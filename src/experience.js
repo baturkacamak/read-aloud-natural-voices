@@ -114,18 +114,33 @@
       runtime.pending = options.anchor || (options.seek !== undefined ? { seconds: options.seek } : null);
       runtime.focusFollow = true; repeatStatus();updateProgress(); markFocus(index);
     }
+    function wordTime(timing, charOffset) {
+      const index = timing.ranges.findIndex(range => range && range.end > charOffset);
+      // Land just inside the word to account for decoder time quantization.
+      return index < 0 ? null : (timing.boundaries[index]?.offset || 0) / 1e7 + .001;
+    }
+    function seekToWord(index, charOffset) {
+      const audio = state.audio;
+      const timing = wordTimings.get(index);
+      if (index !== state.index || runtime.audioIndex !== index || !timing ||
+          !audio || audio.paused || audio.ended || !Number.isFinite(audio.duration)) return false;
+      const seconds = wordTime(timing, charOffset);
+      if (seconds === null) return false;
+      audio.currentTime = Math.min(Math.max(0, audio.duration - .05), seconds);
+      runtime.wordOffset = charOffset;
+      runtime.focusFollow = true;
+      save(true);
+      return true;
+    }
     function metadata(audio, result) {
-      wordTimings.set(state.index,{boundaries:result.boundaries||[],ranges:result.sourceOffsets||[],duration:audio.duration});
+      const timing = { boundaries: result.boundaries || [], ranges: result.sourceOffsets || [], duration: audio.duration };
+      wordTimings.set(state.index, timing);
       if (Number.isFinite(audio.duration) && audio.duration > 0) runtime.durations.set(state.index, audio.duration);
       if (runtime.pending) {
-        const point = runtime.pending; let offset = point.seconds || 0;
-        if (point.charOffset > 0) {
-          const index = result.sourceOffsets?.findIndex(range => range && range.end > point.charOffset);
-          // Land just inside the word: decoder time quantization can otherwise
-          // leave currentTime a fraction before its boundary (the prior word).
-          if (index >= 0) offset = (result.boundaries[index]?.offset || 0) / 1e7 + .001;
-        }
-        audio.currentTime = Math.max(0, Math.min(Math.max(0, audio.duration - .05), offset)); runtime.pending = null;
+        const { charOffset, seconds = 0 } = runtime.pending;
+        const offset = charOffset > 0 ? wordTime(timing, charOffset) ?? seconds : seconds;
+        if (offset > 0) audio.currentTime = Math.min(Math.max(0, audio.duration - .05), offset);
+        runtime.pending = null;
       }
       updateProgress(); save(true);
     }
@@ -422,7 +437,7 @@
     }
     function stopped() { cancelScrub(false);listeningTick();flushListening(); runtime.loop=null; runtime.a=null; runtime.b=null;repeatStatus(); save(true); cancelExportIfActive(); runtime.picker?.(); if (reader) { runtime.focus = false; reader.hidden = true; renderHighlightStyle(); } }
     function cancelExportIfActive() { if (runtime.exporting) cancelExport(); }
-    return { mount, initialize, scrubbing:()=>!!scrub, timeline, seekTo, seekBy, loopTick, nextRepeat, clearRepeat() {runtime.loop=null;repeatStatus();}, beforeSession, audioStarted, metadata, spokenWord, save, perform, stopped, updateProgress,
+    return { mount, initialize, scrubbing:()=>!!scrub, timeline, seekTo, seekBy, seekToWord, loopTick, nextRepeat, clearRepeat() {runtime.loop=null;repeatStatus();}, beforeSession, audioStarted, metadata, spokenWord, save, perform, stopped, updateProgress,
       invalidate() { runtime.durations.clear();wordTimings.clear(); focusSettings(); }, focusOpen: () => runtime.focus,
       resumeFocus() { runtime.focusFollow = true; markFocus(state.index); },
       debug: () => ({ scrub:scrub?.preview?{...scrub.preview}:null, sections:sectionRows,mediaOwned, ...timeline(), loop: runtime.loop, a:runtime.a,b:runtime.b, focus: runtime.focus, exporting: runtime.exporting, exportBlob: runtime.exportBlob, exclusions: [...runtime.excluded].map(element => element.id || elementPath(element)) }) };

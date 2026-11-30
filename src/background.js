@@ -1,4 +1,4 @@
-import { record, exportLog, clearLog } from "./diagnostics.js";
+import { record, trace, exportLog, clearLog } from "./diagnostics.js";
 import "./locales/base.js";
 import "./i18n.js";
 import "./library.js";
@@ -98,6 +98,13 @@ async function activeTab() {
   return tab;
 }
 
+function preparePageSpeech(tab) {
+  // The tabs API may omit the URL until the extension receives activeTab.
+  if (tab && (!tab.url || /^https?:\/\//i.test(tab.url))) {
+    tts.ensureConnected().catch(() => {});
+  }
+}
+
 async function pingContent(tabId) {
   try {
     const response = await chrome.tabs.sendMessage(
@@ -148,6 +155,7 @@ async function sendToTab(tabId, message) {
 async function startOnActiveTab(kind, extra = {}) {
   const tab = await activeTab();
   if (!tab?.id) throw new Error(t("errors.noActiveTab"));
+  preparePageSpeech(tab);
   await library.ready;
   const queueOwner = library.current().queueTabId;
   if (library.current().queueRunning) {
@@ -155,11 +163,6 @@ async function startOnActiveTab(kind, extra = {}) {
     if (queueOwner && queueOwner !== tab.id) { try { await sendToTab(queueOwner, { target: "content", type: "STOP", keepQueue: true }); } catch {} }
   }
   const settings = await getSettings();
-  // Overlap the handshake with content injection and page extraction. Offline
-  // reader tabs must not contact the speech service.
-  if (!tab.url?.startsWith(chrome.runtime.getURL(""))) {
-    tts.ensureConnected().catch(() => {});
-  }
   readingTabId = tab.id;
   return sendToTab(tab.id, {
     target: "content",
@@ -431,6 +434,10 @@ async function localeMessages(code) {
 
 async function handleMessage(message, sender) {
   switch (message.type) {
+    case "DEV_READING_TRACE":
+      trace(message.event, { ...message.details, tabId: sender.tab?.id });
+      return {};
+
     case "DIAGNOSTIC_EVENT": {
       const allowed = ["reading.started", "reading.stopped", "reading.paused", "reading.resumed", "reading.failed", "reading.finished", "audio.error", "audio.play_failed", "page.leaving"];
       if (!allowed.includes(message.event)) return {};
@@ -491,13 +498,19 @@ async function handleMessage(message, sender) {
     case "GET_VOICES":
       return getVoices();
 
+    case "PREPARE_ACTIVE_SPEECH":
+      preparePageSpeech(await activeTab());
+      return {};
+
     case "PREPARE_SPEECH":
       await tts.ensureConnected();
       return {};
 
     case "SPEAK": {
       const settings = message.settings || (await getSettings());
-      const result = await tts.speak(message.text, settings);
+      const requestId = globalThis.__sesliOkuDevLog ? message.requestId : undefined;
+      trace("speech.worker", { requestId, chars: message.text.length, tabId: sender.tab?.id });
+      const result = await tts.speak(message.text, settings, requestId);
       return {
         audio: toBase64(result.audio),
         boundaries: result.boundaries,

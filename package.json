@@ -15,7 +15,7 @@
     "l10n:store": "bash scripts/gemini-magaza.sh",
     "l10n:store:check": "node scripts/check-store.mjs",
     "test:diagnostics": "node tests/diagnostics.mjs",
-    "dev": "node ../browser-extension-toolkit/scripts/live-dev/server.mjs",
+    "dev": "node scripts/live-dev.mjs",
     "vendor:audio": "node scripts/vendor-audio.mjs",
     "build": "npm run locales:build && node scripts/build-extension.mjs"
   },

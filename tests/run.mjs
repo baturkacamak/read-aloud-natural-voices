@@ -236,6 +236,18 @@ async function main() {
 
     const snapshot = () => evalIso("JSON.stringify(__sesliOkuTest.snapshot())").then(JSON.parse);
 
+    console.log("\n  Initial audio status");
+    try {
+      await evalIso(`__sesliOkuTest.syntheticAudio(2000); __sesliOkuTest.requestDelay(400); __sesliOkuTest.startBlocks(['#p1'])`);
+      check("player shows that reading is starting while the first audio is pending",
+        await evalIso(`__sesliOkuTest.snapshot().status === SesliOkuI18n.t('popup.starting')`));
+      await waitFor("first audio playback", async () => (await snapshot()).audioState?.currentTime > 0);
+      check("player shows paragraph progress after the first audio starts",
+        /^1\/\d+$/.test((await snapshot()).status));
+    } finally {
+      await evalIso(`__sesliOkuTest.requestDelay(0); __sesliOkuTest.stop(); __sesliOkuTest.syntheticAudio(150)`);
+    }
+
     console.log('\n  Preferences after closing and reloading, on pages with form fields named id');
     await evalIso(`SesliOkuSettings.update({...SesliOkuSettings.defaults, autoFollow:false})`,true);
     await evalIso(`(() => {
@@ -449,6 +461,21 @@ async function main() {
       await clickAt(await wordPoint('#p2','buradan'));
       await waitFor('clicked word in another paragraph',()=>evalIso(`__sesliOkuTest.snapshot().wordText==='buradan'`));
       check('clicking another paragraph starts at the clicked word', (await snapshot()).index===1 && !(await snapshot()).paused);
+      const start = (await snapshot()).audioState;
+      check('clicking another paragraph plays decoded audio at the word position without a native MP3 seek',
+        start?.buffered && start.currentTime > 0, JSON.stringify(start));
+      const activeSession = (await snapshot()).session;
+      await clickAt(await wordPoint('#p2','doğru'));
+      await waitFor('seek within current audio',()=>evalIso(`__sesliOkuTest.snapshot().wordText==='doğru'`));
+      check('clicking inside loaded audio seeks without restarting the session', (await snapshot()).session===activeSession);
+      const beforeRateChange = (await snapshot()).audioState.currentTime;
+      await evalIso('SesliOkuSettings.update({playbackRate:0.75})', true);
+      await waitFor('buffered playback changes tempo',async () => (await snapshot()).audioState?.rate===0.75);
+      const changedRate = await snapshot();
+      check('buffered playback changes tempo without losing its position or session',
+        changedRate.audioState.buffered && changedRate.session===activeSession && changedRate.audioState.currentTime>=beforeRateChange);
+      await evalIso('SesliOkuSettings.update({playbackRate:1})', true);
+      await waitFor('buffered playback returns to normal tempo',async () => (await snapshot()).audioState?.rate===1);
       await evalIso('__sesliOkuTest.pause()');
       const pausedBeforeClick = await snapshot();
       await clickAt(await wordPoint('#p1','kaydırma'));
@@ -485,6 +512,56 @@ async function main() {
       const stopped = (await snapshot()).session;
       await clickAt(await wordPoint('#p1','metin'));
       check('clicking text after stopping does not start an unsolicited reading', (await snapshot()).session===stopped && !(await snapshot()).playing);
+      try {
+        const text = 'Paragrafın başındaki bölüm okuma sırasına dahil kalır. '.repeat(3) +
+          'Dönüm noktası burasıdır. ' + 'Buradan sonraki bölüm aynı sırayla okunmaya devam eder. '.repeat(6).trim();
+        await evalIso(`(() => {
+          const paragraph = document.createElement('p');
+          paragraph.id = 'click-long';
+          paragraph.textContent = ${JSON.stringify(text)};
+          document.querySelector('#p2').after(paragraph);
+          __sesliOkuTest.syntheticAudio(30000);
+          __sesliOkuTest.requestDelay(1000);
+          __sesliOkuTest.startBlocks(['#p1','#click-long','#p3']);
+        })()`);
+        await waitFor('initial audio before clicking a pending long paragraph',()=>evalIso(`__sesliOkuTest.snapshot().wordText==='Birinci'`));
+        await evalIso('__sesliOkuTest.requestDelay(0)');
+        await clickAt(await wordPoint('#click-long','Dönüm'));
+        await waitFor('playing from the clicked word in a long paragraph',()=>evalIso(`__sesliOkuTest.snapshot().wordText==='Dönüm'`));
+        const jumped = await snapshot();
+        check('clicking a pending long paragraph requests a short opening from the clicked word',
+          jumped.testRequests.some(request=>request.source==='Dönüm noktası burasıdır.'));
+        check('clicking preserves the text before and after the new starting point',
+          jumped.chunks.filter(chunk=>chunk.id==='click-long').map(chunk=>chunk.text).join(' ')===text);
+        const nextText = jumped.chunks.find(chunk=>chunk.id==='p3').text;
+        await WAIT(1400);
+        check('the next paragraph is prepared while the current paragraph still has unread parts',
+          (await snapshot()).testRequests.some(request=>request.source===nextText) &&
+          (await snapshot()).index===jumped.index);
+
+        await evalIso(`__sesliOkuTest.stop(); __sesliOkuTest.syntheticAudio(30000);
+          __sesliOkuTest.requestDelay(400); __sesliOkuTest.startBlocks(['#p1','#click-long','#p3'])`);
+        await waitFor('initial audio before clicking a nearly ready paragraph',()=>evalIso(`__sesliOkuTest.snapshot().wordText==='Birinci'`));
+        await evalIso('__sesliOkuTest.requestDelay(2000)');
+        await clickAt(await wordPoint('#click-long','Dönüm'));
+        await waitFor('seek into earlier prefetch',()=>evalIso(`__sesliOkuTest.snapshot().wordText==='Dönüm'`));
+        check('an earlier prefetch that finishes first is used at the clicked word',
+          (await snapshot()).chunks.filter(chunk=>chunk.id==='click-long').length===1);
+
+        await evalIso(`__sesliOkuTest.stop(); __sesliOkuTest.syntheticAudio(1300);
+          __sesliOkuTest.requestDelay(0); __sesliOkuTest.startBlocks(['#p1','#p2','#p3'])`);
+        await waitFor('initial audio before checking buffered continuation',async () => (await snapshot()).audioState?.currentTime>0);
+        const beforeContinuation = (await snapshot()).session;
+        await clickAt(await wordPoint('#p2','doğru'));
+        const continued = await waitFor('buffered playback continues into the next paragraph', async () => {
+          const current = await snapshot();
+          return current.index===2 && current.audioState?.currentTime>0 && current;
+        });
+        check('buffered playback continues into the next paragraph in the same session',
+          continued.audioState.buffered && continued.session===beforeContinuation+1);
+      } finally {
+        await evalIso(`__sesliOkuTest.stop(); __sesliOkuTest.requestDelay(0); document.getElementById('click-long')?.remove()`);
+      }
       await evalIso('SesliOkuSettings.update(SesliOkuSettings.defaults)',true);
     }
     if (process.env.CLICKS_ONLY) {

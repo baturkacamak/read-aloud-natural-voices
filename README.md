@@ -738,6 +738,13 @@ reload. This workflow changes only development output; release packaging keeps
 using the original manifest and source/build output. The local bridge listens
 only on 127.0.0.1 and does not read browser profiles or send page content.
 
+`npm run dev` prints the path of its reading log and appends events to
+`${XDG_STATE_HOME:-~/.local/state}/read-aloud-natural-voices/dev.jsonl`. Load or
+reload the unpacked extension and refresh the article once after starting the
+dev server. The log records click, speech connection, first audio, download
+completion and browser playback times. It keeps numeric diagnostics and
+random request IDs. Page URLs, article text, credentials and audio are excluded.
+
 During a content-code update active playback stops to avoid two audio players; the toolbar/settings visibility is restored. Theme and reading preferences remain in extension storage.
 
 Windows theme choices show the matching Windows 95, 98, XP or 7 SVG in both the

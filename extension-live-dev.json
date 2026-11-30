@@ -4,6 +4,10 @@
   "hotEntries": [
     "src/content.js"
   ],
+  "reloadEntries": [
+    "src/diagnostics.js",
+    "src/tts.js"
+  ],
   "resetGlobals": [
     "__sesliOkuLoaded",
     "SesliOkuThemes",

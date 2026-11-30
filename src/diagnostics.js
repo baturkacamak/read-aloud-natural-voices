@@ -3,6 +3,10 @@ const KEY = "diagnosticLog";
 const LIMIT = 500;
 let writes = Promise.resolve();
 
+export function trace(event, details = {}) {
+  globalThis.__sesliOkuDevLog?.({ at: Date.now(), ...details, event });
+}
+
 function safeMessage(error) {
   return String(error?.message ?? error ?? "")
     .replace(/(?:https?|wss?|file|blob|chrome-extension):\/\/[^\s)"'<>]+/gi, "[URL]")

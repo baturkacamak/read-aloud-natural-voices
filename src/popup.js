@@ -131,8 +131,7 @@ async function start(type) {
   try {
     await preferences.ready;
     await callBackground(type);
-    setStatus(t("popup.started"));
-    setTimeout(() => window.close(), 220);
+    window.close();
   } catch (error) {
     setStatus(error.message, true);
   } finally {
@@ -143,14 +142,15 @@ async function start(type) {
 }
 
 async function init() {
+  callBackground("PREPARE_ACTIVE_SPEECH").catch(() => {});
   await preferences.ready;
 
   try {
     const { voices, warning } = await callBackground("GET_VOICES");
     renderVoices(voices);
-    if (warning) setStatus(t("popup.voiceWarning"), true);
+    if (warning && !elements.status.textContent) setStatus(t("popup.voiceWarning"), true);
   } catch (error) {
-    setStatus(error.message, true);
+    if (!elements.status.textContent) setStatus(error.message, true);
   }
 }
 

@@ -1,4 +1,4 @@
-import { record } from "./diagnostics.js";
+import { record, trace } from "./diagnostics.js";
 /**
  * Microsoft Edge Read Aloud WebSocket client.
  *
@@ -122,7 +122,7 @@ class EdgeTtsClient {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
-  async ensureConnected() {
+  async ensureConnected(traceId) {
     if (this.connected) return;
     if (this.connecting) return this.connecting;
 
@@ -133,6 +133,7 @@ class EdgeTtsClient {
         `&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}` +
         `&ConnectionId=${randomHex()}`;
 
+      trace("speech.connecting", { requestId: traceId });
       const socket = new WebSocket(url);
       socket.binaryType = "arraybuffer";
 
@@ -177,7 +178,11 @@ class EdgeTtsClient {
 
       socket.addEventListener("message", (event) => this.onMessage(event));
       socket.addEventListener("close", (event) => {
-        if (this.ws === socket) { record("speech.socket_closed", { code: event.code }); this.onSocketClosed(); }
+        if (this.ws === socket) {
+          record("speech.socket_closed", { code: event.code });
+          trace("speech.socket_closed", { code: event.code });
+          this.onSocketClosed();
+        }
       });
       socket.addEventListener("error", () => {
         if (this.ws === socket) { record("speech.socket_error"); this.onSocketClosed(); }
@@ -185,11 +190,15 @@ class EdgeTtsClient {
 
       this.ws = socket;
       record("speech.connected");
+      trace("speech.connected", { requestId: traceId });
       socket.send(configMessage());
     })();
 
     try {
       await this.connecting;
+    } catch (error) {
+      trace("speech.connect_failed", { requestId: traceId });
+      throw error;
     } finally {
       this.connecting = null;
     }
@@ -229,6 +238,7 @@ class EdgeTtsClient {
     if (!request) return;
 
     if (head.includes("Path:turn.start")) {
+      trace("speech.turn_started", { requestId: request.traceId, attempt: request.attempt });
       request.audio = [];
       request.boundaries = [];
       return;
@@ -237,6 +247,8 @@ class EdgeTtsClient {
     if (head.includes("Path:turn.end")) {
       this.pending.delete(requestId);
       const total = request.audio.reduce((sum, part) => sum + part.length, 0);
+      trace("speech.turn_ended", { requestId: request.traceId, attempt: request.attempt,
+        bytes: total, boundaries: request.boundaries.length });
       const audio = new Uint8Array(total);
       let offset = 0;
       for (const part of request.audio) {
@@ -259,12 +271,15 @@ class EdgeTtsClient {
 
     if (isText) return;
 
-    if (head.includes("Path:audio") && body) {
+    if (head.includes("Path:audio") && body?.length) {
+      if (!request.audio.length) {
+        trace("speech.first_audio", { requestId: request.traceId, attempt: request.attempt, bytes: body.length });
+      }
       request.audio.push(body);
     }
   }
 
-  async speak(text, options = {}) {
+  async speak(text, options = {}, traceId) {
     const voice = options.voice || DEFAULT_VOICE;
     const rate = percent(options.rate);
     const pitch = hertz(options.pitch);
@@ -292,7 +307,7 @@ class EdgeTtsClient {
         // socket between two paragraphs.
         if (!this.connected) {
           this.close();
-          await this.ensureConnected();
+          await this.ensureConnected(traceId);
         }
 
         return await new Promise((resolve, reject) => {
@@ -312,10 +327,13 @@ class EdgeTtsClient {
             },
             audio: [],
             boundaries: [],
+            traceId,
+            attempt: attempt + 1,
           });
 
           try {
             this.ws.send(message);
+            trace("speech.sent", { requestId: traceId, attempt: attempt + 1 });
           } catch (error) {
             clearTimeout(timer);
             this.pending.delete(requestId);
@@ -324,6 +342,7 @@ class EdgeTtsClient {
         });
       } catch (error) {
         record("speech.request_failed", { attempt: attempt + 1, error });
+        trace("speech.request_failed", { requestId: traceId, attempt: attempt + 1 });
         lastError = error;
         this.close();
         // A token produced just before a five-minute window boundary can be

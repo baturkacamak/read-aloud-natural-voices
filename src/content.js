@@ -51,6 +51,7 @@
   }
 
   const TEST_MODE = new URLSearchParams(location.search).has("sesliOkuTest");
+  const DEV_MODE = chrome.runtime.getManifest().background?.service_worker === "live-dev-background.js";
   const MAX_CHUNK_CHARS = 900;
   const START_CHUNK_CHARS = 180;
   const CANDIDATE_SELECTOR =
@@ -70,13 +71,13 @@
     session: 0,
     playing: false,
     paused: false,
+    startingAudio: false,
     settings: { ...DEFAULT_SETTINGS },
     audio: null,
     audios: new Set(),
-    blockedResult: null,
-    blockedIndex: -1,
-    cache: new Map(),
-    replayCache: new Map(), replayChunks: null,
+    audioContext: null,
+    audioContextReady: null,
+    audioCache: new Map(),
     highlighted: null,
     host: null,
     ui: null,
@@ -115,6 +116,14 @@
     } catch {} // An extension reload may invalidate this content script.
   }
 
+  function devTrace(event, details = {}) {
+    if (!DEV_MODE) return;
+    try {
+      chrome.runtime.sendMessage({ target: "background", type: "DEV_READING_TRACE", event,
+        details: { at: Date.now(), session: state.session, index: state.index, ...details } }).catch(() => {});
+    } catch {} // Reloading the extension can invalidate the content script.
+  }
+
   window.addEventListener("pagehide", () => { if (state.playing) diagnostic("page.leaving"); });
 
   const experience = globalThis.SesliOkuExperience.create({ state,
@@ -126,6 +135,7 @@
   let lastCaretRange = null;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const decodedAudio = new WeakMap();
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, Number(value) || 0));
@@ -384,6 +394,8 @@
 
   async function requestAudio(text, chunk = null, override = state.settings, persistent = false) {
     if(globalThis.SesliOkuDocument?.book?.kind==='audio')return globalThis.SesliOkuDocument.audioFor(text,chunk);
+    const requestId = DEV_MODE ? crypto.randomUUID() : undefined;
+    devTrace("reading.request", { requestId, chars: text.length });
     const settings = await speechSettings(text, chunk, override);
     const spoken = library.pronounce(text, settings.pronunciationRules);
     // Cache the actual synthesized text and effective voice/prosody, including auto voice selection.
@@ -397,11 +409,14 @@
         const boundaries = words.map((word, index) => ({ offset: Math.round(index / words.length * state.testAudioMs * 10000), duration: Math.round(state.testAudioMs * 10000 / words.length), text: word[0] }));
         let binary = ''; for (const byte of state.testAudio) binary += String.fromCharCode(byte);
         response = { audio: btoa(binary), boundaries };
-      } else response = await sendToBackground({ type: "SPEAK", text: spoken.text, settings });
+      } else response = await sendToBackground({ type: "SPEAK", text: spoken.text, settings, requestId });
       if (persistent) await sendToBackground({type:'EXPORT_CACHE_PUT', key, part:response});
     }
     const boundaries = response.boundaries || [];
-    return { audio: fromBase64(response.audio), boundaries, spoken, sourceOffsets: library.mapBoundaries(spoken, boundaries), voice: settings.voice };
+    const audio = fromBase64(response.audio);
+    const sourceOffsets = library.mapBoundaries(spoken, boundaries);
+    devTrace("reading.result", { requestId, bytes: audio.length, boundaries: boundaries.length });
+    return { audio, boundaries, spoken, sourceOffsets, voice: settings.voice, requestId };
   }
 
   function fromBase64(value) {
@@ -411,22 +426,49 @@
     return bytes;
   }
 
-  function audioFor(index) {
-    if (state.cache.has(index)) return state.cache.get(index);
-    if(state.replayChunks!==state.chunks){state.replayCache.clear();state.replayChunks=state.chunks;}
-    if(state.replayCache.has(index))return state.replayCache.get(index);
-    const promise = requestAudio(state.chunks[index].text, state.chunks[index]);
-    state.cache.set(index, promise);state.replayCache.set(index,promise);
-    if(state.replayCache.size>4)state.replayCache.delete(state.replayCache.keys().next().value);
-    promise.catch(()=>{if(state.replayCache.get(index)===promise)state.replayCache.delete(index);});
-    return promise;
+  function decodeAudio(result) {
+    let decoded = decodedAudio.get(result);
+    if (!decoded) {
+      const decoder = new OfflineAudioContext(1, 1, 24000);
+      decoded = decoder.decodeAudioData(result.audio.slice().buffer);
+      decodedAudio.set(result, decoded);
+    }
+    return decoded;
+  }
+
+  function audioFor(chunk) {
+    const cached = state.audioCache.get(chunk);
+    if (cached) {
+      state.audioCache.delete(chunk);
+      state.audioCache.set(chunk, cached);
+      return cached.promise;
+    }
+
+    const entry = { promise: requestAudio(chunk.text, chunk), ready: false };
+    state.audioCache.set(chunk, entry);
+    if (state.audioCache.size > 4) state.audioCache.delete(state.audioCache.keys().next().value);
+    entry.promise.then(() => {
+      entry.ready = true;
+    }, () => {
+      if (state.audioCache.get(chunk) === entry) state.audioCache.delete(chunk);
+    });
+    return entry.promise;
   }
 
   function prefetch(index) {
-    if (index >= state.chunks.length || state.cache.has(index)) return;
-    const promise = audioFor(index);
-    state.cache.set(index, promise);
-    promise.catch(() => { if (state.cache.get(index) === promise) state.cache.delete(index); });
+    const chunk = state.chunks[index];
+    if (!chunk) return;
+    const promise = audioFor(chunk);
+    if (state.audioContext) promise.then(result => state.audioContext && decodeAudio(result)).catch(() => {});
+  }
+
+  function prefetchNextParagraph(index) {
+    const element = state.chunks[index]?.el;
+    if (!element) return;
+    let next = index + 1;
+    while (state.chunks[next]?.el === element) next++;
+    // The usual prefetch only covers another part of this paragraph here.
+    if (next > index + 1) prefetch(next);
   }
 
   // ---------------------------------------------------------------- player UI
@@ -569,7 +611,7 @@
     experience.invalidate();
     const speechChanged = ["voice", "rate", "pitch", "volume", "autoVoice", "turkishVoice", "englishVoice", "pronunciationRules"].some(key => JSON.stringify(previous[key]) !== JSON.stringify(next[key]));
     if (speechChanged) {
-      state.cache.clear();state.replayCache.clear();
+      state.audioCache.clear();
       if (state.playing) {
         const wasPaused = state.paused;
         const follow = state.followReading;
@@ -1145,7 +1187,8 @@
       ui.status.textContent = t("player.paused");
       ui.status.classList.remove("error");
     } else if (state.playing) {
-      ui.status.textContent = `${Math.min(state.index + 1, state.chunks.length)}/${state.chunks.length}`;
+      ui.status.textContent = state.startingAudio ? t("popup.starting") :
+        `${Math.min(state.index + 1, state.chunks.length)}/${state.chunks.length}`;
       ui.status.classList.remove("error");
     }
   }
@@ -1878,14 +1921,65 @@
 
   // ---------------------------------------------------------------- playback
 
-  function playResult(result, session, chunk) {
+  function activateBufferedOutput() {
+    if (globalThis.SesliOkuDocument?.book?.kind === "audio") return;
+    try {
+      const context = state.audioContext ||= new AudioContext();
+      if (context.state !== "running") state.audioContextReady = context.resume().catch(() => {});
+    } catch {} // Keep native playback available without Web Audio.
+  }
+
+  function closeBufferedOutput() {
+    state.audioContext?.close().catch(() => {});
+    state.audioContext = null;
+    state.audioContextReady = null;
+  }
+
+  function haltPlayback() {
+    for (const audio of state.audios) audio.pause();
+    if (!state.audio) return;
+    if (state.audio.dispose) {
+      state.audio.dispose();
+    } else {
+      state.audio.removeAttribute("src");
+      state.audio.load();
+    }
+  }
+
+  async function playResult(result, session, chunk) {
+    const context = state.audioContext;
+    let buffered = null;
+    if (context) {
+      try {
+        const decoded = await decodeAudio(result);
+        if (context.state !== "running") await Promise.race([state.audioContextReady, sleep(200)]);
+        if (context.state === "running" && session === state.session) {
+          buffered = await globalThis.SesliOkuAudioExport.createPlayback(
+            context, decoded, state.settings.playbackRate, () => session !== state.session
+          );
+        }
+      } catch {} // Try native playback if decoding or tempo conversion fails.
+      await waitWhilePaused(session);
+    }
     return new Promise((resolve) => {
-      if (session !== state.session) return resolve();
+      if (session !== state.session) {
+        buffered?.dispose();
+        return resolve();
+      }
       if (TEST_MODE && state.testAudio) state.testPlayed.push({ id: chunk.el?.id, at: performance.now() });
 
-      const blob = new Blob([result.audio], { type: "audio/mpeg" });
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio();
+      const url = buffered ? null : URL.createObjectURL(new Blob([result.audio], { type: "audio/mpeg" }));
+      const audio = buffered || new Audio();
+      const mediaTrace = (event, details = {}) => devTrace(event, {
+        requestId: result.requestId, positionMs: Math.round(audio.currentTime * 1000),
+        readyState: audio.readyState, networkState: audio.networkState, paused: audio.paused, ...details,
+      });
+      const tracedMediaEvents = ["canplay", "waiting", "seeking", "seeked"];
+      if (DEV_MODE) {
+        for (const event of tracedMediaEvents) {
+          audio[`on${event}`] = () => mediaTrace(`media.${event}`);
+        }
+      }
       const boundaries = result.boundaries || [];
       const wordRanges = buildWordRanges(chunk, boundaries, result.sourceOffsets);
       let wordHighlight = null;
@@ -1900,6 +1994,8 @@
       }
 
       let boundaryIndex = 0;
+      let playedPosition;
+      let advanced = false;
 
       state.audio = audio;
       experience.audioStarted();
@@ -1907,6 +2003,11 @@
 
       const onTimeUpdate = () => {
         if (session !== state.session || !state.playing || checkSleepDeadline() || experience.scrubbing()) return;
+        if (DEV_MODE && !advanced && playedPosition !== undefined && !audio.seeking &&
+            audio.currentTime > playedPosition + .01) {
+          advanced = true;
+          mediaTrace("media.advanced");
+        }
         experience.updateProgress();
         experience.save();
         if (experience.loopTick(audio,result)) return;
@@ -1939,29 +2040,59 @@
         if (settled) return;
         settled = true;
         if (guard) clearInterval(guard);
+        if (DEV_MODE) for (const event of tracedMediaEvents) audio[`on${event}`] = null;
         audio.onended = null;
         audio.onerror = null;
+        audio.onplaying = null;
         audio.ontimeupdate = null;
         audio.onloadedmetadata = null;
-        URL.revokeObjectURL(url);
+        if (url) URL.revokeObjectURL(url);
+        buffered?.dispose();
         state.audios.delete(audio);
         if (session === state.session) clearWordHighlight();
         resolve(value?.blocked ? { blocked: true } : {});
       };
 
-      audio.onloadedmetadata = () => { if (session === state.session) { applyAudioPlaybackRate(audio); experience.metadata(audio, result); onTimeUpdate(); } };
+      audio.onloadedmetadata = () => {
+        if (session !== state.session) return;
+        audio.onloadedmetadata = null;
+        if (DEV_MODE) mediaTrace("media.loadedmetadata");
+        applyAudioPlaybackRate(audio);
+        experience.metadata(audio, result);
+        onTimeUpdate();
+      };
+      audio.onplaying = () => {
+        if (session !== state.session) return;
+        if (DEV_MODE) {
+          playedPosition = audio.currentTime;
+          mediaTrace("media.playing");
+        }
+        if (state.startingAudio) {
+          state.startingAudio = false;
+          updateUi();
+        }
+        prefetchNextParagraph(state.index);
+      };
       audio.onended = finish;
       audio.onerror = () => {
+        if (DEV_MODE) mediaTrace("media.error", { code: audio.error?.code });
         diagnostic("audio.error", { code: audio.error?.code });
         finish();
       };
       audio.ontimeupdate = onTimeUpdate;
       applyAudioPlaybackRate(audio);
 
-      audio.src = url;
+      if (buffered) audio.onloadedmetadata();
+      else audio.src = url;
+      if (DEV_MODE) mediaTrace("media.play", { code: buffered ? 1 : 0 });
       audio.play().catch((error) => {
+        if (session !== state.session) {
+          finish();
+          return;
+        }
         // Pausing while play() is still pending cancels that request, not the paragraph.
-        if (error?.name === "AbortError" && state.paused && session === state.session) return;
+        if (error?.name === "AbortError" && state.paused) return;
+        if (DEV_MODE) mediaTrace("media.rejected", { code: error?.code });
         diagnostic("audio.play_failed", { error: error?.message || error?.name });
         console.warn(
           "[Read Aloud] audio.play() failed:",
@@ -1987,8 +2118,10 @@
           audio.pause();
           finish();
           stop();
+          return;
         }
-      }, 400);
+        buffered?.tick();
+      }, buffered ? 35 : 400);
     });
   }
 
@@ -1998,25 +2131,43 @@
     }
   }
 
-  async function run(session) {
+  async function run(session, opening) {
     while (
       state.playing &&
       session === state.session &&
       state.index < state.chunks.length
     ) {
       if (checkSleepDeadline()) return;
-      const index = state.index;
-      const chunk = state.chunks[index];
+      let index = state.index;
+      let chunk = state.chunks[index];
 
       highlight(chunk.el);
       updateUi();
-      setStatus(state.ui ? `${index + 1}/${state.chunks.length}` : "");
 
       let result;
       try {
-        result = await audioFor(index);
+        const cached = state.audioCache.get(chunk);
+        devTrace("reading.lookup", { chars: chunk.text.length, cached: Boolean(cached?.ready) });
+        if (opening) {
+          const ready = await opening;
+          if (session !== state.session) return;
+          opening = null;
+          result = ready.result;
+          if (ready.chunks) {
+            await waitWhilePaused(session);
+            if (session !== state.session) return;
+            state.chunks = ready.chunks;
+            index = state.index = ready.index;
+            chunk = state.chunks[index];
+            experience.beforeSession(index);
+            updateUi();
+          }
+        } else {
+          result = await audioFor(chunk);
+        }
       } catch (error) {
         if (session !== state.session) return;
+        devTrace("reading.failed");
         diagnostic("reading.failed", { error: error.message });
         setStatus(error.message || t("errors.audio"), true);
         if (state.queueItemId) sendToBackground({ type: "READING_FAILED", queueItemId: state.queueItemId, error: error.message }).catch(() => {});
@@ -2030,8 +2181,8 @@
         hideUiSoon(5000);
         return;
       }
-      state.cache.delete(index);
       if (session !== state.session) return;
+      devTrace("reading.selected", { requestId: result.requestId, chars: chunk.text.length });
 
       prefetch(index + 1);
       await waitWhilePaused(session);
@@ -2040,8 +2191,6 @@
       const outcome = await playResult(result, session, chunk);
       if (session !== state.session) return;
       if (outcome?.blocked) {
-        state.blockedResult = result;
-        state.blockedIndex = index;
         state.playing = false;
         state.paused = false;
         clearHighlight();
@@ -2062,6 +2211,7 @@
     if (session === state.session) {
       state.playing = false;
       state.paused = false;
+      closeBufferedOutput();
       clearHighlight();
       updateUi();
       clearTimeout(state.sleepTimeout);
@@ -2079,36 +2229,25 @@
       sendToBackground({ type: "PREPARE_SPEECH" }).catch(() => {});
     }
     state.session++;
-    for (const audio of state.audios) audio.pause();
-    if (state.audio) {
-      state.audio.removeAttribute("src");
-      state.audio.load();
-    }
+    haltPlayback();
     const session = state.session;
     state.index = index;
+    devTrace("reading.session", { charOffset: options.anchor?.charOffset, paused: !!options.paused });
     diagnostic("reading.started");
     experience.beforeSession(index, options);
     if (state.sleepTimer?.mode === "paragraph") state.sleepTimer.endElement = state.chunks[index]?.el;
     state.playing = true;
     state.paused = !!options.paused;
+    state.startingAudio = true;
     state.followReading = state.settings.autoFollow;
     state.autoScrollUntil = 0;
     state.lastManualScrollAt = 0;
-
-    const blocked =
-      state.blockedIndex === index && state.blockedResult
-        ? state.blockedResult
-        : null;
-    state.cache.clear();
-    if (blocked) state.cache.set(index, Promise.resolve(blocked));
-    state.blockedResult = null;
-    state.blockedIndex = -1;
 
     clearWordHighlight();
     showUi();
     syncSettingsInputs();
     updateUi();
-    run(session).catch((error) => {
+    run(session, options.opening).catch((error) => {
       diagnostic("reading.failed", { error: error?.message });
       console.warn("[Read Aloud] playback loop failed:", error);
       if (session !== state.session) return;
@@ -2157,6 +2296,7 @@
   }
 
   function stop(keepQueue = false) {
+    devTrace("reading.stopped");
     diagnostic("reading.stopped");
     experience.stopped();
     clearTimeout(state.sleepTimeout);
@@ -2170,16 +2310,11 @@
     state.lastManualScrollAt = 0;
     state.index = 0;
     state.chunks = [];
-    state.cache.clear();state.replayCache.clear();
-    state.blockedResult = null;
-    state.blockedIndex = -1;
+    state.audioCache.clear();
     clearHighlight();
 
-    for (const audio of state.audios) audio.pause();
-    if (state.audio) {
-      state.audio.removeAttribute("src");
-      state.audio.load();
-    }
+    haltPlayback();
+    closeBufferedOutput();
 
     setStatus(t("player.stopped"));
     updateUi();
@@ -2545,6 +2680,55 @@
   // Capture the text caret before outside-click handling collapses settings
   // and moves the document under the pointer. Only actual text glyphs count.
   const CLICK_CONTROL = "a, button, input, select, textarea, label, summary, audio, video, [contenteditable]:not([contenteditable='false']), [role='link'], [role='button'], [role='checkbox'], [role='switch'], [role='slider'], [role='textbox'], [role='combobox'], [role='tab'], #sesli-oku-host";
+
+  function readFromClickedWord(chunks, { index, charOffset }) {
+    experience.clearRepeat();
+    activateBufferedOutput();
+    if (chunks === state.chunks && (!state.audioContext || state.audio?.dispose) && experience.seekToWord(index, charOffset)) {
+      devTrace("reading.seek", { charOffset });
+      state.followReading = state.settings.autoFollow;
+      state.autoScrollUntil = 0;
+      state.lastManualScrollAt = 0;
+      updateUi();
+      return;
+    }
+
+    state.chunks = chunks;
+    const anchor = { charOffset, seconds: 0 };
+    const chunk = chunks[index];
+    const cached = state.audioCache.get(chunk);
+    if (chunk.text.length > START_CHUNK_CHARS && !cached?.ready &&
+        globalThis.SesliOkuDocument?.book?.kind !== "audio") {
+      // Keep preceding text available for backward navigation. Synthesize the
+      // short opening at the clicked word while the rest can be prefetched.
+      const prefix = chunk.text.slice(0, charOffset).trimEnd();
+      const parts = prefix ? [{ ...chunk, text: prefix }] : [];
+      const firstIndex = index + parts.length;
+      let cursor = charOffset;
+      for (const text of splitText(chunk.text.slice(charOffset), MAX_CHUNK_CHARS, true)) {
+        const offset = chunk.text.indexOf(text, cursor);
+        parts.push({ ...chunk, text, offset: (chunk.offset || 0) + offset });
+        cursor = offset + text.length;
+      }
+      const splitChunks = [...chunks.slice(0, index), ...parts, ...chunks.slice(index + 1)];
+      if (cached) {
+        // The prefetch may already be close to completion. Use the first
+        // successful result and keep its corresponding text offsets.
+        const opening = Promise.any([
+          cached.promise.then(result => ({ result })),
+          audioFor(splitChunks[firstIndex]).then(result => ({ result, chunks: splitChunks, index: firstIndex })),
+        ]).catch(error => { throw error.errors[1]; });
+        startSession(index, { anchor, opening });
+      } else {
+        state.chunks = splitChunks;
+        startSession(firstIndex);
+      }
+      return;
+    }
+
+    startSession(index, { anchor });
+  }
+
   let readingClick = null;
   document.addEventListener("mousedown", event => {
     readingClick = null;
@@ -2572,6 +2756,7 @@
         Math.hypot(event.clientX - click.x, event.clientY - click.y) > 6 || !window.getSelection()?.isCollapsed ||
         click.element.closest(`${CLICK_CONTROL}, ${SKIP_SELECTOR}`)) return;
     const node = click.range.startContainer;
+    devTrace("reading.click");
     const locate = chunks => {
       for (let index = 0; index < chunks.length; index++) {
         const chunk = chunks[index]; if (!chunk.el?.contains(node)) continue;
@@ -2586,10 +2771,7 @@
     };
     let chunks = state.chunks; let target = locate(chunks);
     if (!target) { chunks = buildChunks(collectBlocks()); target = locate(chunks); }
-    if (!target) return;
-    state.chunks = chunks;
-    experience.clearRepeat();
-    startSession(target.index, { anchor: { charOffset: target.charOffset, seconds: 0 } });
+    if (target) readFromClickedWord(chunks, target);
   });
 
   // Close the on-page settings panel when clicking anywhere outside the bar.
@@ -2703,7 +2885,7 @@
           wordText: range?.toString() || "",
           chunks: state.chunks.map(chunk => ({ id: chunk.el?.id, text: chunk.text })),
           settings: { ...state.settings },
-          audioState: state.audio ? {rate:state.audio.playbackRate,defaultRate:state.audio.defaultPlaybackRate,currentTime:state.audio.currentTime,duration:state.audio.duration,readyState:state.audio.readyState,paused:state.audio.paused} : null,
+          audioState: state.audio ? {rate:state.audio.playbackRate,defaultRate:state.audio.defaultPlaybackRate,currentTime:state.audio.currentTime,duration:state.audio.duration,readyState:state.audio.readyState,paused:state.audio.paused,buffered:!!state.audio.dispose} : null,
           speedLabel: state.ui?.speed.textContent,
           sleepTimer: state.sleepTimer ? { mode: state.sleepTimer.mode, deadline: state.sleepTimer.deadline } : null,
           gapWaiting: state.gapWaiting,
