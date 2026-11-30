@@ -52,6 +52,7 @@
 
   const TEST_MODE = new URLSearchParams(location.search).has("sesliOkuTest");
   const MAX_CHUNK_CHARS = 900;
+  const START_CHUNK_CHARS = 180;
   const CANDIDATE_SELECTOR =
     "p, li, blockquote, h1, h2, h3, h4, h5, h6, td, dd, figcaption, div, section";
   const SKIP_SELECTOR =
@@ -168,7 +169,16 @@
       .trim();
   }
 
-  function splitText(text, maxChars = MAX_CHUNK_CHARS) {
+  function splitText(text, maxChars = MAX_CHUNK_CHARS, fastStart = false) {
+    // Return a short opening sentence without shrinking all subsequent requests.
+    // Keep the original text intact so DOM offsets and word highlighting agree.
+    if (fastStart && text.length > START_CHUNK_CHARS) {
+      const sentence = /[.!?…]\s+/u.exec(text);
+      let end = sentence && sentence.index + 1 <= START_CHUNK_CHARS
+        ? sentence.index + 1 : text.lastIndexOf(" ", START_CHUNK_CHARS);
+      if (end < 1) end = START_CHUNK_CHARS;
+      return [text.slice(0, end), ...splitText(text.slice(end).trimStart(), maxChars)];
+    }
     // Split after sentence punctuation only when whitespace follows, so
     // decimals like "3.5" and abbreviations inside a token stay intact.
     const sentences = text.split(/(?<=[.!?…])\s+/u);
@@ -313,12 +323,12 @@
     return blocks.filter((block) => !block.drop);
   }
 
-  function buildChunks(blocks) {
+  function buildChunks(blocks, fastStart = true) {
     const chunks = [];
     for (const block of blocks) {
       const map = block.map || buildTextMap(block.el);
       let cursor = 0;
-      for (const part of globalThis.SesliOkuDocument?.book?.kind==='audio' ? [block.text] : splitText(block.text)) {
+      for (const part of globalThis.SesliOkuDocument?.book?.kind==='audio' ? [block.text] : splitText(block.text, MAX_CHUNK_CHARS, fastStart && chunks.length === 0)) {
         if (part.length < 2) continue;
         let offset = block.text.indexOf(part, cursor);
         if (offset < 0) offset = cursor;
@@ -1023,7 +1033,7 @@
           <button data-act="follow" class="follow" title="${t("player.follow")}" data-i18n-title="player.follow" data-i18n="player.follow">${t("player.follow")}</button>
           <div class="actions">
           <button data-act="speed" class="speed" title="${t("player.speed")}" data-i18n-title="player.speed">1.0×</button>
-          <button data-act="settings" class="icon" title="${t("settings.title")}" aria-label="${t("settings.title")}" data-i18n-title="settings.title" data-i18n-aria-label="settings.title" aria-expanded="false" aria-controls="sesli-oku-settings">⚙</button>
+          <button data-act="settings" class="icon settings-toggle" title="${t("settings.title")}" aria-label="${t("settings.title")}" data-i18n-title="settings.title" data-i18n-aria-label="settings.title" aria-expanded="false" aria-controls="sesli-oku-settings"><span aria-hidden="true">⚙</span><span class="settings-toggle-track" aria-hidden="true"></span></button>
           <button data-act="close" class="close" title="${t("player.close")}" data-i18n-title="player.close">✕</button>
           </div>
           </div>
@@ -2065,6 +2075,9 @@
   }
 
   function startSession(index, options = {}) {
+    if (!TEST_MODE && globalThis.SesliOkuDocument?.book?.kind !== 'audio') {
+      sendToBackground({ type: "PREPARE_SPEECH" }).catch(() => {});
+    }
     state.session++;
     for (const audio of state.audios) audio.pause();
     if (state.audio) {
@@ -2367,7 +2380,7 @@
 
     const chunks = [];
     let localCursor = 0;
-    for (const part of splitText(remaining)) {
+    for (const part of splitText(remaining, MAX_CHUNK_CHARS, true)) {
       if (part.length < 2) continue;
       let local = remaining.indexOf(part, localCursor);
       if (local < 0) local = localCursor;
@@ -2380,7 +2393,7 @@
       localCursor = local + part.length;
     }
     for (const block of following) {
-      chunks.push(...buildChunks([block]));
+      chunks.push(...buildChunks([block], false));
     }
 
     state.chunks = chunks;
@@ -2431,7 +2444,7 @@
       startFromCursor(settings);
       return;
     }
-    state.chunks = splitText(text).map((part) => ({ text: part, el: null }));
+    state.chunks = splitText(text, MAX_CHUNK_CHARS, true).map((part) => ({ text: part, el: null }));
     startSession(0);
   }
 
@@ -2606,6 +2619,11 @@
 
   if (TEST_MODE) {
     window.__sesliOkuTest = {
+      splitStartup: text => splitText(text, MAX_CHUNK_CHARS, true),
+      mappedChunks: selector => {
+        const el = document.querySelector(selector);
+        return buildChunks([{ el, text: cleanText(el.innerText) }]).map(({ text, offset }) => ({ text, offset }));
+      },
       shadowWord: () => {
         const block = collectBlocks().find(b => b.text.includes("Shadow article"));
         const chunk = buildChunks([block])[0];

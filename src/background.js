@@ -155,6 +155,11 @@ async function startOnActiveTab(kind, extra = {}) {
     if (queueOwner && queueOwner !== tab.id) { try { await sendToTab(queueOwner, { target: "content", type: "STOP", keepQueue: true }); } catch {} }
   }
   const settings = await getSettings();
+  // Overlap the handshake with content injection and page extraction. Offline
+  // reader tabs must not contact the speech service.
+  if (!tab.url?.startsWith(chrome.runtime.getURL(""))) {
+    tts.ensureConnected().catch(() => {});
+  }
   readingTabId = tab.id;
   return sendToTab(tab.id, {
     target: "content",
@@ -485,6 +490,10 @@ async function handleMessage(message, sender) {
     case 'VAULT_REMOVE': await globalThis.SesliOkuVault.remove(message.id);return {};
     case "GET_VOICES":
       return getVoices();
+
+    case "PREPARE_SPEECH":
+      await tts.ensureConnected();
+      return {};
 
     case "SPEAK": {
       const settings = message.settings || (await getSettings());

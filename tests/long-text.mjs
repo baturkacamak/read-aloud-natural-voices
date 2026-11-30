@@ -17,7 +17,11 @@ export async function checkLongText({ evalIso, check }) {
     try {
       const started = performance.now();
       const blocks = __sesliOkuTest.collect();
+      const chunks = __sesliOkuTest.mappedChunks('#long-text-part-0');
+      const cases = [expected, 'Sözcük '.repeat(200).trim(), 'x'.repeat(1100), 'Kısa cümle.'];
+      const startup = cases.map(text => ({ text, parts: __sesliOkuTest.splitStartup(text) }));
       return { ms: performance.now() - started, count: blocks.length,
+        chunks, startup,
         chars: blocks.reduce((sum, block) => sum + block.text.length, 0),
         exact: blocks.every((block, index) => block.id === 'long-text-part-' + index && block.text === expected && block.mapped) };
     } finally { article.remove(); }
@@ -27,4 +31,8 @@ export async function checkLongText({ evalIso, check }) {
   // Generous headroom for CI; the former growing-string loop stalls for tens
   // of seconds on this size, whereas a linear walk completes well below 3 s.
   check('book-sized article preparation avoids a long main-thread stall', result.ms < 3000, Math.round(result.ms) + ' ms');
+  check('startup sends a short first chunk and keeps normal-sized following chunks', result.startup.every(({parts}) => parts[0].length <= 180 && parts.every(part => part.length <= 900)) && result.startup[0].parts[1].length > 180);
+  check('startup splitting preserves all text including unbroken words', result.startup.every(({text, parts}) => parts.join('').replace(/\s/g, '') === text.replace(/\s/g, '')));
+  check('startup chunk ends at the first sentence when possible', result.startup[0].parts[0] === 'Başlangıç Uzun yazının sözcükleri doğru sırayla ve kesintisiz okunabilmelidir.');
+  check('startup splitting preserves original DOM text offsets', result.chunks.every(chunk => result.startup[0].text.slice(chunk.offset, chunk.offset + chunk.text.length) === chunk.text));
 }
