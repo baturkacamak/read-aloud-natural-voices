@@ -400,7 +400,8 @@
       }
       .reading-library textarea { display: block; margin: 5px 0; resize: vertical; }
       .library-url input { flex: 1; }
-      .playback-strip { display: flex; align-items: center; gap: 8px; box-sizing: border-box; width: 100%; max-width: 1120px; margin: 0 auto; padding: 5px 12px 8px; font-size: 11px; }
+      .playback-controls { box-sizing: border-box; width: 100%; max-width: 1120px; margin: 0 auto; padding-inline: 12px; }
+      .playback-strip { display: flex; align-items: center; gap: 8px; padding: 5px 0 8px; font-size: 11px; }
       .playback-strip button { display: grid; place-items: center; box-sizing: border-box; width: auto; height: 25px; min-height: 25px; padding: 0 7px; flex: none; font-size: 11px; border-radius: var(--theme-radius, 5px); background: var(--theme-button, #ffffff12); }
       .playback-strip input { flex: 1; min-width: 30px; width: 100%; }
       .playback-strip output { flex: none; font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -421,7 +422,7 @@
       .focus-reader[data-background="paper"] .focus-text { position: relative; background: #fbfaf4; color: #232720; }
       .focus-reader[data-background="dark"] .focus-text { position: relative; background: #1b1d1f; color: #ecefea; }
       .exclude-preview { position: fixed; inset: auto; margin: 0; padding: 0; pointer-events: none; box-sizing: border-box; border: 2px dashed #ee8c26; background: #ee8c2622; }
-      @media (max-width: 460px) { .playback-strip { padding: 5px 4px; gap: 4px; } .playback-strip button { padding: 0 4px; } .playback-strip output { font-size: 9px; } }
+      @media (max-width: 460px) { .playback-controls { padding-inline: 4px; } .playback-strip { padding-block: 5px; gap: 4px; } .playback-strip button { padding: 0 4px; } .playback-strip output { font-size: 9px; } }
     }
   `;
   globalThis.SesliOkuLibrary = Object.freeze({ ready, pageKey, queueUrl, mutate, css, action, subscribe, dictionary, pronounce, mapBoundaries, detectLanguage, stripMp3Tags, mount,

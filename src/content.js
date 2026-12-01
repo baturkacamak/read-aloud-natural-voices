@@ -843,6 +843,7 @@
       state.ui.settings.classList.toggle("open", open);
     });
     syncPageLayout();
+    state.ui.settingsButton.classList.toggle("active", open);
     state.ui.settingsButton.setAttribute("aria-expanded", String(open));
     if (open) {
       syncSettingsInputs();
@@ -1075,7 +1076,7 @@
           <button data-act="follow" class="follow" title="${t("player.follow")}" data-i18n-title="player.follow" data-i18n="player.follow">${t("player.follow")}</button>
           <div class="actions">
           <button data-act="speed" class="speed" title="${t("player.speed")}" data-i18n-title="player.speed">1.0×</button>
-          <button data-act="settings" class="icon settings-toggle" title="${t("settings.title")}" aria-label="${t("settings.title")}" data-i18n-title="settings.title" data-i18n-aria-label="settings.title" aria-expanded="false" aria-controls="sesli-oku-settings"><span aria-hidden="true">⚙</span><span class="settings-toggle-track" aria-hidden="true"></span></button>
+          <button data-act="settings" class="icon settings-toggle" title="${t("settings.title")}" aria-label="${t("settings.title")}" data-i18n-title="settings.title" data-i18n-aria-label="settings.title" aria-expanded="false" aria-controls="sesli-oku-settings"><span aria-hidden="true">⚙</span></button>
           <button data-act="close" class="close" title="${t("player.close")}" data-i18n-title="player.close">✕</button>
           </div>
           </div>

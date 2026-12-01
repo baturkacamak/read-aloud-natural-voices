@@ -211,7 +211,8 @@
       background: var(--theme-button-hover);
       color: var(--text);
     }
-    [data-theme]:where(:not([data-theme="modern"])) button:active {
+    [data-theme]:where(:not([data-theme="modern"])) button:active,
+    [data-theme]:where(:not([data-theme="modern"])) button.settings-toggle.active {
       box-shadow: var(--theme-pressed);
       transform: none;
     }
@@ -697,7 +698,7 @@
       }
       [data-theme]:where(:not([data-theme="modern"])) details[open] > summary { border-bottom: 1px solid var(--border); }
       [data-theme]:where(:not([data-theme="modern"])) .library-item { margin: 0; }
-      [data-theme]:where(:not([data-theme="modern"])) .repeat-controls { margin: 0 6px 6px; }
+      [data-theme] .repeat-controls { margin: 0 0 6px; }
       :is([data-theme="win95"], [data-theme="win98"]) details {
         border-radius: 0; background: var(--bg); box-shadow: inset 1px 1px #ffffff55;
       }

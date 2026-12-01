@@ -370,25 +370,8 @@
     @layer base, themes, preferences;
     @layer preferences {
       .settings.open { display: block; }
-      button.settings-toggle {
-        display: flex; align-items: center; justify-content: center; gap: 6px;
-        width: 62px; flex-shrink: 0; padding: 0 6px;
-      }
-      button.settings-toggle[aria-expanded="true"] {
+      [data-theme="modern"] button.settings-toggle.active {
         background: var(--accent, #d9f27a); color: var(--accent-text, #12160f);
-      }
-      .settings-toggle-track {
-        position: relative; box-sizing: border-box; width: 26px; height: 16px;
-        flex-shrink: 0; border: 1px solid currentColor; border-radius: 999px;
-      }
-      .settings-toggle-track::before {
-        content: ""; position: absolute; top: 2px; left: 2px;
-        width: 10px; height: 10px; border-radius: 50%; background: currentColor;
-        transition: transform .15s ease;
-      }
-      [aria-expanded="true"] > .settings-toggle-track::before { transform: translateX(10px); }
-      @media (prefers-reduced-motion: reduce) {
-        .settings-toggle-track::before { transition: none; }
       }
       .preferences { font: inherit; color: inherit; min-width: 0; }
       .pref-profile-box { margin-bottom: 10px; font-size: 11px; }
