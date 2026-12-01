@@ -3,7 +3,7 @@ import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { createServer } from 'node:http';
-import { startLiveDev } from '../../browser-extension-toolkit/scripts/live-dev/server.mjs';
+import { startLiveDev } from '../../shared-browser-extension-toolkit/scripts/live-dev/server.mjs';
 
 const project = process.cwd();
 const config = JSON.parse(await readFile(resolve(project, 'extension-live-dev.json'), 'utf8'));

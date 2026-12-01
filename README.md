@@ -750,7 +750,7 @@ During a content-code update active playback stops to avoid two audio players; t
 Windows theme choices show the matching Windows 95, 98, XP or 7 SVG in both the
 menu and selected value. Icons are local assets, generated from YouTube Comment
 Navigator 95's shared logo components. To synchronize them, run
-`node ../browser-extension-toolkit/scripts/sync-windows-theme-icons.mjs` from this
+`node ../shared-browser-extension-toolkit/scripts/sync-windows-theme-icons.mjs` from this
 project; add `--check` to detect stale assets.
 
 MP3 dışa aktarma, işlem başlarken seçili oynatma hızını dosyanın sesine uygular; ses perdesini koruyan dönüşüm cihazda yapılır. 1× hızda yeniden kodlama yapılmaz. Normal hızdaki sunucu sesi önbellekte tutulur; hız değişiklikleri yeniden sentez gerektirmez. Sesli kitap/çevrimdışı kayıt oynatımı kendi hız ayarını kullanır.
