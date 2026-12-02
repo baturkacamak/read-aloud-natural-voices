@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node tests/run.mjs",
+    "test": "node tests/speech-connection.mjs && node tests/run.mjs",
     "test:i18n": "npm run locales:check && node tests/i18n.mjs",
     "locales:build": "node scripts/enforce-invariants.mjs && node scripts/build-locales.mjs",
     "locales:check": "node scripts/build-locales.mjs --check",

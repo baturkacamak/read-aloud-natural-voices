@@ -51,9 +51,11 @@
   }
 
   const TEST_MODE = new URLSearchParams(location.search).has("sesliOkuTest");
-  const DEV_MODE = chrome.runtime.getManifest().background?.service_worker === "live-dev-background.js";
+  const DEV_MODE = /^live-dev-background(?:-bundled)?\.js$/.test(chrome.runtime.getManifest().background?.service_worker);
   const MAX_CHUNK_CHARS = 900;
   const START_CHUNK_CHARS = 180;
+  const CURSOR_CONTINUATION_CHARS = 240;
+  const MAX_CURSOR_CHUNK_CHARS = 300;
   const CANDIDATE_SELECTOR =
     "p, li, blockquote, h1, h2, h3, h4, h5, h6, td, dd, figcaption, div, section";
   const SKIP_SELECTOR =
@@ -72,6 +74,7 @@
     playing: false,
     paused: false,
     startingAudio: false,
+    retryAnchor: null,
     settings: { ...DEFAULT_SETTINGS },
     audio: null,
     audios: new Set(),
@@ -136,6 +139,7 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const decodedAudio = new WeakMap();
+  const cursorChunkLists = new WeakSet();
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, Number(value) || 0));
@@ -179,14 +183,17 @@
       .trim();
   }
 
+  function openingEnd(text) {
+    if (text.length <= START_CHUNK_CHARS) return text.length;
+    const sentence = /[.!?…]\s+/u.exec(text.slice(0, START_CHUNK_CHARS + 1));
+    if (sentence) return sentence.index + 1;
+    return Math.max(0, text.lastIndexOf(" ", START_CHUNK_CHARS)) || START_CHUNK_CHARS;
+  }
+
   function splitText(text, maxChars = MAX_CHUNK_CHARS, fastStart = false) {
-    // Return a short opening sentence without shrinking all subsequent requests.
     // Keep the original text intact so DOM offsets and word highlighting agree.
     if (fastStart && text.length > START_CHUNK_CHARS) {
-      const sentence = /[.!?…]\s+/u.exec(text);
-      let end = sentence && sentence.index + 1 <= START_CHUNK_CHARS
-        ? sentence.index + 1 : text.lastIndexOf(" ", START_CHUNK_CHARS);
-      if (end < 1) end = START_CHUNK_CHARS;
+      const end = openingEnd(text);
       return [text.slice(0, end), ...splitText(text.slice(end).trimStart(), maxChars)];
     }
     // Split after sentence punctuation only when whitespace follows, so
@@ -226,6 +233,22 @@
     }
     if (current) parts.push(current);
     return parts;
+  }
+
+  function splitCursorText(text) {
+    if (!text) return [];
+    const start = openingEnd(text);
+    const opening = text.slice(0, start);
+    const remaining = text.slice(start).trimStart();
+    if (!remaining) return [opening];
+    if (remaining.length <= CURSOR_CONTINUATION_CHARS) return [opening, remaining];
+
+    // Keep the first continuation small enough to prepare during the opening.
+    const prefix = remaining.slice(0, CURSOR_CONTINUATION_CHARS + 1);
+    const sentenceEnds = [...prefix.matchAll(/[.!?…](?=\s)/gu)];
+    const end = (sentenceEnds.at(-1)?.index ?? -1) + 1 ||
+      Math.max(0, prefix.lastIndexOf(" ")) || CURSOR_CONTINUATION_CHARS;
+    return [opening, remaining.slice(0, end), ...splitText(remaining.slice(end).trimStart(), MAX_CURSOR_CHUNK_CHARS)];
   }
 
   // Walk the rendered (composed) tree: slots replace their fallback and open
@@ -333,12 +356,12 @@
     return blocks.filter((block) => !block.drop);
   }
 
-  function buildChunks(blocks, fastStart = true) {
+  function buildChunks(blocks, fastStart = true, maxChars = MAX_CHUNK_CHARS) {
     const chunks = [];
     for (const block of blocks) {
       const map = block.map || buildTextMap(block.el);
       let cursor = 0;
-      for (const part of globalThis.SesliOkuDocument?.book?.kind==='audio' ? [block.text] : splitText(block.text, MAX_CHUNK_CHARS, fastStart && chunks.length === 0)) {
+      for (const part of globalThis.SesliOkuDocument?.book?.kind==='audio' ? [block.text] : splitText(block.text, maxChars, fastStart && chunks.length === 0)) {
         if (part.length < 2) continue;
         let offset = block.text.indexOf(part, cursor);
         if (offset < 0) offset = cursor;
@@ -361,7 +384,9 @@
     }
     const response = await request;
     if (!response?.ok) {
-      throw new Error(response?.error || t("errors.background"));
+      throw Object.assign(new Error(response?.error || t("errors.background")), {
+        retryableSpeech: response?.retryableSpeech === true,
+      });
     }
     return response;
   }
@@ -2132,7 +2157,7 @@
     }
   }
 
-  async function run(session, opening) {
+  async function run(session, { opening, prefetchOpening, anchor } = {}) {
     while (
       state.playing &&
       session === state.session &&
@@ -2142,15 +2167,33 @@
       let index = state.index;
       let chunk = state.chunks[index];
 
+      const cached = state.audioCache.get(chunk);
+      if (!cached?.ready) state.startingAudio = true;
       highlight(chunk.el);
       updateUi();
 
       let result;
       try {
-        const cached = state.audioCache.get(chunk);
         devTrace("reading.lookup", { chars: chunk.text.length, cached: Boolean(cached?.ready) });
+        const requested = opening || audioFor(chunk);
+        if (prefetchOpening) {
+          prefetchOpening = false;
+          prefetch(index + 1);
+        }
+        let response;
+        try {
+          response = await requested;
+        } catch (error) {
+          if (!error.retryableSpeech) throw error;
+          await sleep(1000);
+          await waitWhilePaused(session);
+          if (session !== state.session) return;
+          devTrace("reading.retry");
+          opening = null;
+          response = await audioFor(chunk);
+        }
         if (opening) {
-          const ready = await opening;
+          const ready = response;
           if (session !== state.session) return;
           opening = null;
           result = ready.result;
@@ -2161,10 +2204,11 @@
             index = state.index = ready.index;
             chunk = state.chunks[index];
             experience.beforeSession(index);
+            anchor = null;
             updateUi();
           }
         } else {
-          result = await audioFor(chunk);
+          result = response;
         }
       } catch (error) {
         if (session !== state.session) return;
@@ -2179,18 +2223,25 @@
         publishSleepTimer();
         clearHighlight();
         updateUi();
-        hideUiSoon(5000);
+        if (error.retryableSpeech) state.retryAnchor = anchor;
+        else hideUiSoon(5000);
         return;
       }
       if (session !== state.session) return;
       devTrace("reading.selected", { requestId: result.requestId, chars: chunk.text.length });
 
       prefetch(index + 1);
+      // Short clips can end before a single lookahead request finishes.
+      if (cursorChunkLists.has(state.chunks) &&
+          globalThis.SesliOkuDocument?.book?.kind !== "audio") {
+        prefetch(index + 2);
+      }
       await waitWhilePaused(session);
       if (session !== state.session) return;
 
       const outcome = await playResult(result, session, chunk);
       if (session !== state.session) return;
+      anchor = null;
       if (outcome?.blocked) {
         state.playing = false;
         state.paused = false;
@@ -2233,6 +2284,7 @@
     haltPlayback();
     const session = state.session;
     state.index = index;
+    state.retryAnchor = null;
     devTrace("reading.session", { charOffset: options.anchor?.charOffset, paused: !!options.paused });
     diagnostic("reading.started");
     experience.beforeSession(index, options);
@@ -2248,7 +2300,7 @@
     showUi();
     syncSettingsInputs();
     updateUi();
-    run(session, options.opening).catch((error) => {
+    run(session, options).catch((error) => {
       diagnostic("reading.failed", { error: error?.message });
       console.warn("[Read Aloud] playback loop failed:", error);
       if (session !== state.session) return;
@@ -2265,14 +2317,14 @@
 
     if (!state.playing) {
       if (state.index >= state.chunks.length) state.index = 0;
-      startSession(state.index);
+      startSession(state.index, { anchor: state.retryAnchor });
       return;
     }
 
     state.paused = !state.paused;
     diagnostic(state.paused ? "reading.paused" : "reading.resumed");
     experience.save(true);
-    if (state.audio) {
+    if (state.audios.has(state.audio)) {
       if (state.paused) state.audio.pause();
       else state.audio.play().catch(() => {});
     }
@@ -2310,6 +2362,7 @@
     state.followReading = true;
     state.lastManualScrollAt = 0;
     state.index = 0;
+    state.retryAnchor = null;
     state.chunks = [];
     state.audioCache.clear();
     clearHighlight();
@@ -2516,7 +2569,7 @@
 
     const chunks = [];
     let localCursor = 0;
-    for (const part of splitText(remaining, MAX_CHUNK_CHARS, true)) {
+    for (const part of splitCursorText(remaining)) {
       if (part.length < 2) continue;
       let local = remaining.indexOf(part, localCursor);
       if (local < 0) local = localCursor;
@@ -2528,12 +2581,11 @@
       });
       localCursor = local + part.length;
     }
-    for (const block of following) {
-      chunks.push(...buildChunks([block], false));
-    }
+    const readingChunks = chunks.concat(buildChunks(following, chunks.length === 1, MAX_CURSOR_CHUNK_CHARS));
 
-    state.chunks = chunks;
-    startSession(0);
+    cursorChunkLists.add(readingChunks);
+    state.chunks = readingChunks;
+    startSession(0, { prefetchOpening: true });
   }
 
   // ------------------------------------------------------------------- start
@@ -2706,12 +2758,13 @@
       const parts = prefix ? [{ ...chunk, text: prefix }] : [];
       const firstIndex = index + parts.length;
       let cursor = charOffset;
-      for (const text of splitText(chunk.text.slice(charOffset), MAX_CHUNK_CHARS, true)) {
+      for (const text of splitCursorText(chunk.text.slice(charOffset))) {
         const offset = chunk.text.indexOf(text, cursor);
         parts.push({ ...chunk, text, offset: (chunk.offset || 0) + offset });
         cursor = offset + text.length;
       }
       const splitChunks = [...chunks.slice(0, index), ...parts, ...chunks.slice(index + 1)];
+      cursorChunkLists.add(splitChunks);
       if (cached) {
         // The prefetch may already be close to completion. Use the first
         // successful result and keep its corresponding text offsets.
@@ -2722,7 +2775,7 @@
         startSession(index, { anchor, opening });
       } else {
         state.chunks = splitChunks;
-        startSession(firstIndex);
+        startSession(firstIndex, { prefetchOpening: true });
       }
       return;
     }

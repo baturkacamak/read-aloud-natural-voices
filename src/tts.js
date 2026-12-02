@@ -115,6 +115,7 @@ class EdgeTtsClient {
     this.ws = null;
     this.pending = new Map();
     this.connecting = null;
+    this.generation = 0;
     this.voice = DEFAULT_VOICE;
   }
 
@@ -126,8 +127,11 @@ class EdgeTtsClient {
     if (this.connected) return;
     if (this.connecting) return this.connecting;
 
-    this.connecting = (async () => {
+    if (this.ws) this.disconnect(this.ws, t("tts.disconnected"));
+    const generation = this.generation;
+    const connecting = this.connecting = (async () => {
       const token = await generateSecMsGecV2();
+      if (generation !== this.generation) throw new Error(t("tts.connectionClosed"));
       const url =
         `${WSS_URL}&Sec-MS-GEC=${token}` +
         `&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}` +
@@ -176,16 +180,26 @@ class EdgeTtsClient {
         socket.addEventListener("close", onClose);
       });
 
-      socket.addEventListener("message", (event) => this.onMessage(event));
+      if (generation !== this.generation) {
+        socket.close();
+        throw new Error(t("tts.connectionClosed"));
+      }
+
+      socket.addEventListener("message", (event) => {
+        if (this.ws === socket) this.onMessage(event);
+      });
       socket.addEventListener("close", (event) => {
         if (this.ws === socket) {
           record("speech.socket_closed", { code: event.code });
           trace("speech.socket_closed", { code: event.code });
-          this.onSocketClosed();
+          this.disconnect(socket, t("tts.disconnected"));
         }
       });
       socket.addEventListener("error", () => {
-        if (this.ws === socket) { record("speech.socket_error"); this.onSocketClosed(); }
+        if (this.ws === socket) {
+          record("speech.socket_error");
+          this.disconnect(socket, t("tts.disconnected"));
+        }
       });
 
       this.ws = socket;
@@ -195,12 +209,12 @@ class EdgeTtsClient {
     })();
 
     try {
-      await this.connecting;
+      await connecting;
     } catch (error) {
       trace("speech.connect_failed", { requestId: traceId });
       throw error;
     } finally {
-      this.connecting = null;
+      if (this.connecting === connecting) this.connecting = null;
     }
   }
 
@@ -211,9 +225,10 @@ class EdgeTtsClient {
     this.pending.clear();
   }
 
-  onSocketClosed() {
+  disconnect(socket, message) {
     this.ws = null;
-    this.rejectPending(t("tts.disconnected"));
+    this.rejectPending(message);
+    if (socket.readyState !== WebSocket.CLOSED) socket.close();
   }
 
   onMessage(event) {
@@ -285,7 +300,6 @@ class EdgeTtsClient {
     const pitch = hertz(options.pitch);
     const volume = percent(options.volume);
 
-    const requestId = randomHex();
     const ssml =
       `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" ` +
       `xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${voice.slice(0, 5)}">` +
@@ -294,26 +308,29 @@ class EdgeTtsClient {
       escapeXml(text) +
       `</prosody></voice></speak>`;
 
-    const message =
-      `X-RequestId:${requestId}\r\n` +
-      `Content-Type:application/ssml+xml\r\n` +
-      `X-Timestamp:${edgeTimestamp()}Z\r\n` +
-      `Path:ssml\r\n\r\n${ssml}`;
-
+    const generation = this.generation;
     let lastError;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        // Reconnect if the worker was suspended or the service closed the
-        // socket between two paragraphs.
-        if (!this.connected) {
-          this.close();
-          await this.ensureConnected(traceId);
-        }
+        if (generation !== this.generation) throw new Error(t("tts.connectionClosed"));
+        await this.ensureConnected(traceId);
+        if (generation !== this.generation) throw new Error(t("tts.connectionClosed"));
+
+        const socket = this.ws;
+        const requestId = randomHex();
+        const message =
+          `X-RequestId:${requestId}\r\n` +
+          `Content-Type:application/ssml+xml\r\n` +
+          `X-Timestamp:${edgeTimestamp()}Z\r\n` +
+          `Path:ssml\r\n\r\n${ssml}`;
 
         return await new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             this.pending.delete(requestId);
             reject(new Error(t("tts.timeout")));
+            if (this.ws === socket && !this.pending.size) {
+              this.disconnect(socket, t("tts.disconnected"));
+            }
           }, 60000);
 
           this.pending.set(requestId, {
@@ -332,7 +349,7 @@ class EdgeTtsClient {
           });
 
           try {
-            this.ws.send(message);
+            socket.send(message);
             trace("speech.sent", { requestId: traceId, attempt: attempt + 1 });
           } catch (error) {
             clearTimeout(timer);
@@ -341,27 +358,21 @@ class EdgeTtsClient {
           }
         });
       } catch (error) {
+        if (generation !== this.generation) throw new Error(t("tts.connectionClosed"));
         record("speech.request_failed", { attempt: attempt + 1, error });
         trace("speech.request_failed", { requestId: traceId, attempt: attempt + 1 });
         lastError = error;
-        this.close();
-        // A token produced just before a five-minute window boundary can be
-        // stale; regenerate once with the current clock.
+        // A failed request must not close a socket another request is using.
         if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
       }
     }
-    throw lastError;
+    throw Object.assign(new Error(lastError.message), { retryableSpeech: true });
   }
 
   close() {
-    const socket = this.ws;
-    this.ws = null;
-    if (socket) {
-      try {
-        socket.close();
-      } catch {}
-    }
-    this.rejectPending(t("tts.connectionClosed"));
+    this.generation++;
+    this.connecting = null;
+    if (this.ws) this.disconnect(this.ws, t("tts.connectionClosed"));
   }
 }
 

@@ -576,6 +576,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
+        retryableSpeech: message.type === "SPEAK" && error?.retryableSpeech === true,
       });
     }
   );

@@ -232,9 +232,89 @@ async function main() {
     await waitFor("content test hook", async () =>
       evalIso("typeof window.__sesliOkuTest === 'object'")
     );
-    await evalIso("__sesliOkuTest.syntheticAudio(150)");
-
     const snapshot = () => evalIso("JSON.stringify(__sesliOkuTest.snapshot())").then(JSON.parse);
+
+    console.log("\n  Live speech recovery and cursor startup");
+    const speechFixture = (await readFile(path.join(ROOT, "tests", "fixture.mp3"))).toString("base64");
+    try {
+      await evalIso(`(() => {
+        const paragraph = document.createElement('p');
+        paragraph.id = 'speech-recovery-fixture';
+        paragraph.textContent = 'Kısa açılış cümlesi burada biter. ' +
+          Array.from({ length: 19 }, (_, index) =>
+            'Sıradaki ses parçası ilk cümle okunurken hazırlanmalıdır, sıra ' + (index + 1) + '.').join(' ');
+        document.querySelector('#p1').before(paragraph);
+        const range = document.createRange();
+        range.setStart(paragraph.firstChild, 0);
+        range.collapse(true);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+        window.restoreSpeechMessages = chrome.runtime.sendMessage;
+        window.speechCalls = [];
+        window.speechFailure = null;
+        window.rejectContinuation = true;
+        chrome.runtime.sendMessage = async (message, ...args) => {
+          if (message.type === 'PREPARE_SPEECH') return { ok: true };
+          if (message.type !== 'SPEAK') return restoreSpeechMessages(message, ...args);
+          const entry = { text: message.text, started: performance.now(), index: __sesliOkuTest.snapshot().index };
+          speechCalls.push(entry);
+          if (speechCalls.length === 2) await new Promise(resolve => { window.speechFailure = resolve; });
+          else if (speechCalls.length === 1) await new Promise(resolve => setTimeout(resolve, 200));
+          entry.ended = performance.now();
+          if (speechCalls[1] === entry || (rejectContinuation && speechCalls[1]?.text === message.text)) {
+            return { ok: false, error: 'Synthetic disconnect', retryableSpeech: true };
+          }
+          return { ok: true, audio: ${JSON.stringify(speechFixture)}, boundaries: [] };
+        };
+        return chrome.runtime.sendMessage({ target:'background', type:'START_FROM_CURSOR' });
+      })()`, true);
+      await waitFor('cursor opening starts', () => evalIso(`__sesliOkuTest.snapshot().audioState?.currentTime > 0`));
+      check('cursor startup requests a short continuation before the opening download finishes',
+        await evalIso(`speechCalls[1]?.text.length <= 240 && speechCalls[1].started < speechCalls[0].ended`));
+      check('cursor reading keeps later requests short and preserves the paragraph text',
+        await evalIso(`(() => {
+          const chunks = __sesliOkuTest.snapshot().chunks.filter(chunk => chunk.id === 'speech-recovery-fixture');
+          return chunks.slice(2).every(chunk => chunk.text.length <= 300) &&
+            chunks.map(chunk => chunk.text).join(' ') === document.getElementById('speech-recovery-fixture').textContent;
+        })()`));
+      check('the third cursor chunk is requested while playback is still on the first',
+        await evalIso(`speechCalls.some(call => call.index === 0 && call.text === __sesliOkuTest.snapshot().chunks[2].text)`));
+      await evalIso(`__sesliOkuTest.playback()`);
+      const paused = await snapshot();
+      await waitFor('pending continuation request', () => evalIso(`typeof speechFailure === 'function'`));
+      await evalIso(`__sesliOkuTest.playback()`);
+      await waitFor('player waits on continuation after resuming', async () => (await snapshot()).index === 1);
+      await evalIso(`rejectContinuation = false; speechFailure()`);
+      const resumed = await waitFor('failed continuation is retried and played in the same session', () => evalIso(`
+        (() => { const s = __sesliOkuTest.snapshot(); return s.index === 1 && s.audioState?.currentTime > 0 &&
+          s.audioState.currentTime < s.audioState.duration && s.playing &&
+          speechCalls.filter(call => call.text === speechCalls[1].text).length === 2 && s; })()
+      `), 4500).catch(() => null);
+      check('resume recovers a transient speech error at the same position', resumed?.session === paused.session);
+
+      await evalIso(`__sesliOkuTest.stop(); speechCalls.length = 0; rejectContinuation = true;
+        chrome.runtime.sendMessage({ target:'background', type:'START_FROM_CURSOR' })`, true);
+      await waitFor('player waits on the next continuation', async () => (await snapshot()).index === 1);
+      await evalIso(`speechFailure()`);
+      await waitFor('persistent speech failure is shown', async () => (await snapshot()).status === 'Synthetic disconnect');
+      await WAIT(5200);
+      check('persistent speech failure keeps the player available at the failed chunk',
+        await evalIso(`document.querySelector('#sesli-oku-host').matches(':popover-open') && __sesliOkuTest.snapshot().index === 1`));
+      await evalIso(`rejectContinuation = false; __sesliOkuTest.playback()`);
+      const retried = await waitFor('manual retry plays the failed chunk', () => evalIso(`
+        (() => { const s = __sesliOkuTest.snapshot(); return s.index === 1 && s.playing &&
+          s.audioState?.currentTime > 0 && s.audioState.currentTime < s.audioState.duration; })()
+      `), 4500).catch(() => false);
+      check('play retries a persistent failure from the same chunk', retried);
+    } finally {
+      await evalIso(`chrome.runtime.sendMessage = restoreSpeechMessages; __sesliOkuTest.stop();
+        document.querySelector('#speech-recovery-fixture')?.remove(); getSelection().removeAllRanges();`);
+    }
+    if (process.env.SPEECH_RECOVERY_ONLY) {
+      console.log(`\n${passed} passed, ${failed} failed`);
+      if (failed) process.exitCode = 1;
+      return;
+    }
 
     console.log("\n  Initial audio status");
     try {

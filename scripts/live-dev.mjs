@@ -13,7 +13,7 @@ await mkdir(stateDir, { recursive: true, mode: 0o700 });
 await appendFile(log, '', { mode: 0o600 });
 
 const events = new Set([
-  'dev.worker', 'reading.click', 'reading.session', 'reading.stopped', 'reading.failed',
+  'dev.worker', 'reading.click', 'reading.session', 'reading.stopped', 'reading.failed', 'reading.retry',
   'reading.lookup', 'reading.request', 'reading.result', 'reading.selected', 'reading.seek',
   'media.play', 'media.loadedmetadata', 'media.canplay', 'media.waiting', 'media.seeking',
   'media.seeked', 'media.playing', 'media.advanced', 'media.error', 'media.rejected',
