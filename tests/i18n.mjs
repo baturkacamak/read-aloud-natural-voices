@@ -79,6 +79,26 @@ const manifestKeys = [...baseKeys].filter(key => key.startsWith("manifest."));
 check("manifest strings are part of the catalog", manifestKeys.length >= 8, String(manifestKeys.length));
 check("every language translates manifest strings", codes.every(code => manifestKeys.every(key => catalogs[code][key])));
 
+const localizedStatusKeys = [
+  "diagnostics.description",
+  "library.export.parts",
+  "library.export.slow",
+  "library.export.keepOpen",
+  "library.export.tempo",
+  "library.export.videoParts",
+];
+const copiedStatusLocales = codes.filter(code => code !== "en" && localizedStatusKeys.some(key =>
+  catalogs[code][key] === catalogs.en[key]
+));
+check("diagnostics and export status messages are localized", copiedStatusLocales.length === 0, copiedStatusLocales.join(", "));
+
+const invalidVideoErrorLocales = codes.filter(code => {
+  const reload = catalogs[code]["errors.videoReload"];
+  const unavailable = catalogs[code]["errors.videoUnavailable"];
+  return reload === unavailable || !reload?.includes("Edge") || !reload?.includes("MP4") || !unavailable?.includes("MP4");
+});
+check("video errors give distinct reload and compatibility messages", invalidVideoErrorLocales.length === 0, invalidVideoErrorLocales.join(", "));
+
 // ---------------------------------------------------------------- runtime
 
 const storage = {};
