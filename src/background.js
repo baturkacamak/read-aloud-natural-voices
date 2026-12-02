@@ -182,43 +182,51 @@ async function startOnActiveTab(kind, extra = {}) {
   });
 }
 
-let menusCreated = false;
+let menuUpdates = Promise.resolve();
 
-function createMenus() {
-  menusCreated = true;
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: "edge-ra-read-page",
-      title: t("background.menu.readPage"),
-      contexts: ["page"],
-    });
-    chrome.contextMenus.create({
-      id: "edge-ra-read-selection",
-      title: t("background.menu.readSelection"),
-      contexts: ["selection"],
-    });
-    chrome.contextMenus.create({
-      id: "edge-ra-read-here",
-      title: t("background.menu.readHere"),
-      contexts: ["page", "selection"],
-    });
-    chrome.contextMenus.create({
-      id: "edge-ra-stop",
-      title: t("background.menu.stop"),
-      contexts: ["page", "selection"],
+function menuOperation(call) {
+  return new Promise((resolve, reject) => {
+    call(() => {
+      const error = chrome.runtime.lastError;
+      if (error) reject(new Error(error.message));
+      else resolve();
     });
   });
 }
 
-i18n?.subscribe(() => {
-  if (menusCreated) createMenus();
+function refreshMenus() {
+  menuUpdates = menuUpdates.then(async () => {
+    const items = [{
+      id: "edge-ra-read-page",
+      title: t("background.menu.readPage"),
+      contexts: ["page"],
+    }, {
+      id: "edge-ra-read-selection",
+      title: t("background.menu.readSelection"),
+      contexts: ["selection"],
+    }, {
+      id: "edge-ra-read-here",
+      title: t("background.menu.readHere"),
+      contexts: ["page", "selection"],
+    }, {
+      id: "edge-ra-stop",
+      title: t("background.menu.stop"),
+      contexts: ["page", "selection"],
+    }];
+    await menuOperation(callback => chrome.contextMenus.removeAll(callback));
+    for (const item of items) {
+      await menuOperation(callback => chrome.contextMenus.create(item, callback));
+    }
+  }).catch(error => record("menus.update_failed", { error }));
+}
+
+// The worker can wake before onStartup/onInstalled or without either event.
+i18n?.ready.then(() => {
+  i18n.subscribe(refreshMenus);
+  refreshMenus();
 });
-// Rebuild once when the stored locale is known, including service-worker wakes
-// where onStartup/onInstalled did not run in this lifetime.
-i18n?.ready.then(() => createMenus());
 
 function initializeExtension() {
-  createMenus();
   // Sleep timers belong to live playback sessions, not browser restarts.
   chrome.storage.local.remove("readingTimer").catch(() => {});
   library.mutate({ type: "queueStop" }).catch(() => {});
