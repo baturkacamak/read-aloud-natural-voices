@@ -1,8 +1,13 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readlink, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { createServer } from 'node:http';
+import { createServer as createSocketServer } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { startLiveDev } from '../../shared-browser-extension-toolkit/scripts/live-dev/server.mjs';
 
@@ -28,6 +33,73 @@ async function snapshotVideoPage(output) {
     await rename(target + '.tmp', target);
   }));
   return folder + '/video-export.html';
+}
+
+async function acquireStartupLock() {
+  // An abstract socket is released by the kernel even if startup is interrupted.
+  const name = createHash('sha256').update(project).digest('hex');
+  const socket = createSocketServer(connection => connection.destroy());
+  const deadline = Date.now() + 10000;
+  while (true) {
+    try {
+      await new Promise((resolve, reject) => {
+        socket.once('error', reject);
+        socket.listen(`\0read-aloud-dev-${name}`, () => {
+          socket.removeListener('error', reject);
+          resolve();
+        });
+      });
+      return socket;
+    } catch (error) {
+      socket.removeAllListeners('listening');
+      if (error.code !== 'EADDRINUSE') throw error;
+      if (Date.now() >= deadline) throw new Error('Another dev startup is still in progress.');
+      await delay(50);
+    }
+  }
+}
+
+async function isProjectDev(pid) {
+  try {
+    const cwd = await readlink(`/proc/${pid}/cwd`);
+    if (cwd !== project) return false;
+    const executable = basename(await readlink(`/proc/${pid}/exe`));
+    if (executable !== 'node' && executable !== 'nodejs') return false;
+    const [, script] = (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0');
+    return !!script && resolve(cwd, script) === fileURLToPath(import.meta.url);
+  } catch (error) {
+    if (['ENOENT', 'ESRCH', 'EACCES'].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+async function stopPreviousDev() {
+  if (!config.port) return;
+  const { stdout } = await promisify(execFile)('ss', [
+    '-4Hltnp', 'sport', '=', `:${config.port}`,
+  ], { timeout: 2000 });
+  const listeners = stdout.split('\n').filter(line => {
+    const address = line.trim().split(/\s+/)[3];
+    return address === `127.0.0.1:${config.port}` || address === `0.0.0.0:${config.port}`;
+  });
+  if (!listeners.length) return;
+  const owners = listeners.join('\n').match(/\bpid=\d+/g) ?? [];
+  const pid = Number(owners[0]?.slice(4));
+  if (listeners.length !== 1 || owners.length !== 1 || !await isProjectDev(pid)) {
+    throw new Error(`Port ${config.port} is already in use by another process.`);
+  }
+
+  console.log('Stopping the previous dev session…');
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error;
+  }
+  const deadline = Date.now() + 5000;
+  while (await isProjectDev(pid)) {
+    if (Date.now() >= deadline) throw new Error('The previous dev session did not shut down in time.');
+    await delay(50);
+  }
 }
 
 const stateDir = resolve(process.env.XDG_STATE_HOME || resolve(homedir(), '.local/state'), 'read-aloud-natural-voices');
@@ -83,8 +155,10 @@ const server = createServer(async (request, response) => {
   }
 });
 
+const startupLock = process.platform === 'linux' ? await acquireStartupLock() : null;
 let dev;
 try {
+  if (startupLock) await stopPreviousDev();
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -128,4 +202,6 @@ globalThis.__sesliOkuDevLog({ event: 'dev.worker', at: Date.now() });
   server.close();
   await dev?.close();
   throw error;
+} finally {
+  startupLock?.close();
 }

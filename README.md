@@ -736,6 +736,9 @@ and CSS edits update the extension inside already-open matching pages, without
 reloading the extension or the page. Each update disposes tracked listeners,
 timers, observers and subscriptions before mounting the new code.
 
+On Linux, running `npm run dev` again shuts down the previous dev session for
+this checkout before starting a new one. Restart detection uses `ss` from iproute2.
+
 Manifest, background, and MAIN-world hook changes require one extension/page
 reload. This workflow changes only development output; release packaging keeps
 using the original manifest and source/build output. The local bridge listens
