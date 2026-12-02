@@ -191,5 +191,5 @@
     return new BufferedPlayback(context, original, buffer, rate);
   }
 
-  globalThis.SesliOkuAudioExport = {convert, encodeTempo, createPlayback};
+  globalThis.SesliOkuAudioExport = {convert, encodeTempo, createPlayback, playbackBuffer};
 })();

@@ -9,7 +9,17 @@ import "./insights.js";
 const library = globalThis.SesliOkuLibrary;
 const i18n = globalThis.SesliOkuI18n;
 const t = (key, params) => (i18n ? i18n.t(key, params) : key);
-import { tts, listVoices } from "./tts.js";
+import { tts, videoTts, listVoices } from "./tts.js";
+import { createVideoExports, speechCacheId, VIDEO_EXPORT_PAGE } from "./video-export-background.js";
+import { captionTransitions } from "./video-caption.js";
+
+const videoExports = createVideoExports({
+  library, vault: globalThis.SesliOkuVault, getVoices, t,
+  async synthesize(text, settings, job) {
+    const result = await videoTts.speak(text, settings, undefined, job);
+    return { audio: toBase64(result.audio), boundaries: result.boundaries };
+  },
+});
 
 const VOICES_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -212,7 +222,10 @@ function initializeExtension() {
   // Sleep timers belong to live playback sessions, not browser restarts.
   chrome.storage.local.remove("readingTimer").catch(() => {});
   library.mutate({ type: "queueStop" }).catch(() => {});
-  library.mutate({ type: "export", value: null }).catch(() => {});
+  library.ready.then(async () => {
+    if (!library.current().export?.background) await library.mutate({ type: "export", value: null });
+    await videoExports.recover();
+  }).catch(() => {});
   globalThis.SesliOkuVault.list().then(books=>Promise.all(books.filter(book=>book.status==='working').map(book=>globalThis.SesliOkuVault.remove(book.id)))).catch(()=>{});
 }
 chrome.runtime.onInstalled.addListener(initializeExtension);
@@ -283,6 +296,14 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
+async function clearTabExport(tabId) {
+  await library.ready;
+  const job = library.current().export;
+  if (job?.tabId !== tabId || !["working", "paused"].includes(job.status)) return;
+  if (job.bookId) globalThis.SesliOkuVault.remove(job.bookId).catch(() => {});
+  await library.mutate({ type: "export", jobId: job.jobId, from: ["working", "paused"], value: { status: "canceled" } });
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (tabId === readingTabId) record("reading.tab_closed", { tabId });
   if (tabId === readingTabId) {
@@ -291,7 +312,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     chrome.storage.local.remove("readingTimer").catch(() => {});
   }
   if (library.current().queueTabId === tabId) library.mutate({ type: "queueStop" }).catch(() => {});
-  if (library.current().export?.tabId === tabId) {const id=library.current().export.bookId;if(id)globalThis.SesliOkuVault.remove(id).catch(()=>{});library.mutate({ type: "export", value: { status: "canceled" } }).catch(() => {});}
+  clearTabExport(tabId).catch(() => {});
   globalThis.SesliOkuVault.list().then(books=>Promise.all(books.filter(book=>book.status==='working'&&book.ownerTabId===tabId).map(book=>globalThis.SesliOkuVault.remove(book.id)))).catch(()=>{});
   queueStarted.delete(tabId);
 });
@@ -348,9 +369,14 @@ async function startQueuePage(tabId) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === "loading") clearTabExport(tabId).catch(() => {});
   if (info.status === "complete") startQueuePage(tabId).catch(error => console.warn("[Read Aloud]", error));
 });
 chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === videoExports.alarm) {
+    videoExports.recover().catch(() => {});
+    return;
+  }
   if (alarm.name !== QUEUE_ALARM) return;
   library.ready.then(async () => {
     const value = library.current();
@@ -372,6 +398,9 @@ async function libraryAction(message, sender) {
   const tab = sender?.tab?.id ? sender.tab : await activeTab();
   const context = { url: sender?.tab?.id ? sender.url || tab?.url : tab?.url, title: tab?.title || t("common.page") };
   if (action === "context") {
+    context.videoExport = videoExports.availability();
+    context.videoExportVersion = 2;
+    if (context.videoExport === "available") context.captionTransitions = captionTransitions;
     if(context.url?.startsWith(chrome.runtime.getURL('src/reader.html'))){const id=new URL(context.url).searchParams.get('book');if(id){const book=await globalThis.SesliOkuVault.get(id);if(book?.kind==='audio')context.speech=book.settings;}}
     return { context };
   }
@@ -416,7 +445,19 @@ async function libraryAction(message, sender) {
     if (opened.status === "complete") { await chrome.storage.session.remove(`resume-${created.id}`); await sendToTab(created.id, { target: "content", type: "LIBRARY_ACTION", action: "resume", args: { anchor: item.anchor } }); }
     return { message: t("background.bookmarkOpening") };
   }
-  if (action === "cancelExport" && library.current().export?.tabId) return sendToTab(library.current().export.tabId, { target: "content", type: "LIBRARY_ACTION", action, args });
+  if (action === "downloadVideo") { await videoExports.download(); return { message: "" }; }
+  if (["pauseExport", "resumeExport", "downloadPartial", "cancelExport", "resumeVideo"].includes(action)) {
+    const job = library.current().export;
+    if (!job || (args.jobId && args.jobId !== job.jobId)) return { message: "" };
+    if (job.background) {
+      const method = { pauseExport: "pause", resumeExport: "resume", downloadPartial: "downloadPartial",
+        cancelExport: "cancel", resumeVideo: "resume" }[action];
+      await videoExports[method](job.jobId);
+    } else if (job.tabId) {
+      return sendToTab(job.tabId, { target: "content", type: "LIBRARY_ACTION", action, args: { jobId: job.jobId } });
+    }
+    return { message: "" };
+  }
   if (!tab?.id) throw new Error(t("errors.noActivePage"));
   return sendToTab(tab.id, { target: "content", type: "LIBRARY_ACTION", action, args });
 }
@@ -460,10 +501,30 @@ async function handleMessage(message, sender) {
     }
     case "LIBRARY_MUTATE": {
       const operation = message.operation;
-      if (operation?.type === "export" && operation.value?.status === "working") operation.value.tabId = await senderTabId(sender);
+      if (operation?.type === "export" && ["working", "paused"].includes(operation.value?.status)) operation.value.tabId = await senderTabId(sender);
       return { library: await library.mutate(operation) };
     }
     case "LIBRARY_ACTION": await library.ready; return libraryAction(message, sender);
+    case "BEGIN_VIDEO_EXPORT":
+      await library.ready;
+      await videoExports.begin(message.value, sender);
+      return {};
+    case "VIDEO_EXPORT_AUDIO":
+    case "VIDEO_EXPORT_PROGRESS":
+    case "VIDEO_EXPORT_DIAGNOSTIC":
+    case "VIDEO_EXPORT_ERROR":
+      if (sender.url !== chrome.runtime.getURL(VIDEO_EXPORT_PAGE)) throw new Error(t("errors.videoUnavailable"));
+      if (message.type === "VIDEO_EXPORT_AUDIO") return { part: await videoExports.audio(message.id, message.index) };
+      if (message.type === "VIDEO_EXPORT_ERROR") return { message: t("errors.videoUnavailable") };
+      if (message.type === "VIDEO_EXPORT_DIAGNOSTIC") {
+        await record("video.export_failed", {
+          jobId: message.id, index: message.index, chunks: message.chunks, phase: message.phase,
+          errorName: message.errorName, cause: message.cause,
+        });
+        return {};
+      }
+      await videoExports.progress(message);
+      return {};
     case "CONTENT_READY": {
       const tabId = sender?.tab?.id;
       if (tabId) {
@@ -486,8 +547,7 @@ async function handleMessage(message, sender) {
     }
     case 'EXPORT_CACHE_GET':
     case 'EXPORT_CACHE_PUT': {
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(message.key)));
-      const id = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const id = await speechCacheId(message.key);
       if (message.type === 'EXPORT_CACHE_GET') return {part: await globalThis.SesliOkuVault.exportGet(id)};
       await globalThis.SesliOkuVault.exportPut(id, message.part); return {};
     }
@@ -572,11 +632,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleMessage(message, sender).then(
     (data) => sendResponse({ ok: true, ...data }),
     async (error) => {
-      await record("worker.request_failed", { error, tabId: sender?.tab?.id });
+      if (sender?.url !== chrome.runtime.getURL(VIDEO_EXPORT_PAGE)) {
+        await record("worker.request_failed", { error, tabId: sender?.tab?.id });
+      }
       sendResponse({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
         retryableSpeech: message.type === "SPEAK" && error?.retryableSpeech === true,
+        errorName: sender?.url === chrome.runtime.getURL(VIDEO_EXPORT_PAGE) ? error?.name : undefined,
       });
     }
   );

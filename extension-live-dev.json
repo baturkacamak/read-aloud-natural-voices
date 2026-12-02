@@ -6,7 +6,14 @@
   ],
   "reloadEntries": [
     "src/diagnostics.js",
-    "src/tts.js"
+    "src/tts.js",
+    "src/video-export.html",
+    "src/video-export.js",
+    "src/video-caption.js",
+    "src/video-export-background.js",
+    "src/video-job-store.js",
+    "src/vendor/video/codecs.mjs",
+    "src/vendor/video/aac-worker.js"
   ],
   "resetGlobals": [
     "__sesliOkuLoaded",

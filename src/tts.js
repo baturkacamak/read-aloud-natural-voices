@@ -27,6 +27,13 @@ export const DEFAULT_VOICE = "tr-TR-EmelNeural";
 export const DEFAULT_FORMAT = "audio-24khz-48kbitrate-mono-mp3";
 
 const decoder = new TextDecoder();
+const VIDEO_RETRY_DELAYS = [350, 1500, 4000];
+const VIDEO_CONNECTION_MAX_AGE_MS = 9 * 60_000;
+const NON_RETRYABLE_CLOSE_CODES = new Set([1002, 1003, 1007, 1008, 1009, 1010, 1015]);
+
+function speechError(message, cause, event) {
+  return Object.assign(new Error(message), { speechCause: cause, code: event?.code, wasClean: event?.wasClean });
+}
 
 function randomHex(bytes = 16) {
   const buffer = new Uint8Array(bytes);
@@ -111,8 +118,10 @@ function appendMetadata(request, jsonText) {
 }
 
 class EdgeTtsClient {
-  constructor() {
+  constructor(video = false) {
+    this.video = video;
     this.ws = null;
+    this.connectedAt = 0;
     this.pending = new Map();
     this.connecting = null;
     this.generation = 0;
@@ -124,7 +133,11 @@ class EdgeTtsClient {
   }
 
   async ensureConnected(traceId) {
-    if (this.connected) return;
+    if (this.connected) {
+      // Long MP4 jobs have seen the service drop a connection around ten minutes.
+      // Only rotate between requests so a part already being synthesized can finish.
+      if (!this.video || this.pending.size || performance.now() - this.connectedAt < VIDEO_CONNECTION_MAX_AGE_MS) return;
+    }
     if (this.connecting) return this.connecting;
 
     if (this.ws) this.disconnect(this.ws, t("tts.disconnected"));
@@ -147,7 +160,7 @@ class EdgeTtsClient {
           try {
             socket.close();
           } catch {}
-          reject(new Error(t("tts.connectTimeout")));
+          reject(speechError(t("tts.connectTimeout"), "connect_timeout"));
         }, 15000);
 
         const cleanup = () => {
@@ -161,18 +174,15 @@ class EdgeTtsClient {
           resolve();
         };
         const onError = () => {
+          // A failed WebSocket handshake emits error before close. Keep the
+          // close listener for video so the request retains its close code.
+          if (this.video) return;
           cleanup();
-          reject(
-            new Error(t("tts.rejected"))
-          );
+          reject(speechError(t("tts.rejected"), "handshake_error"));
         };
         const onClose = (event) => {
           cleanup();
-          reject(
-            new Error(
-              t("tts.closedWithCode", { code: event.code || "?" })
-            )
-          );
+          reject(speechError(t("tts.closedWithCode", { code: event.code || "?" }), "handshake_closed", event));
         };
 
         socket.addEventListener("open", onOpen);
@@ -190,22 +200,29 @@ class EdgeTtsClient {
       });
       socket.addEventListener("close", (event) => {
         if (this.ws === socket) {
-          record("speech.socket_closed", { code: event.code });
+          if (!this.video) record("speech.socket_closed", { code: event.code });
           trace("speech.socket_closed", { code: event.code });
-          this.disconnect(socket, t("tts.disconnected"));
+          this.disconnect(socket, speechError(t("tts.disconnected"), "socket_closed", event));
         }
       });
       socket.addEventListener("error", () => {
-        if (this.ws === socket) {
+        if (this.ws === socket && !this.video) {
           record("speech.socket_error");
-          this.disconnect(socket, t("tts.disconnected"));
+          this.disconnect(socket, speechError(t("tts.disconnected"), "socket_error"));
         }
       });
 
       this.ws = socket;
-      record("speech.connected");
+      this.connectedAt = performance.now();
+      if (!this.video) record("speech.connected");
       trace("speech.connected", { requestId: traceId });
-      socket.send(configMessage());
+      try {
+        socket.send(configMessage());
+      } catch {
+        const error = speechError(t("tts.disconnected"), "config_send_failed");
+        this.disconnect(socket, error);
+        throw error;
+      }
     })();
 
     try {
@@ -218,16 +235,16 @@ class EdgeTtsClient {
     }
   }
 
-  rejectPending(message) {
+  rejectPending(error) {
     for (const [, request] of this.pending) {
-      request.reject(new Error(message));
+      request.reject(error);
     }
     this.pending.clear();
   }
 
-  disconnect(socket, message) {
+  disconnect(socket, error) {
     this.ws = null;
-    this.rejectPending(message);
+    this.rejectPending(typeof error === "string" ? new Error(error) : error);
     if (socket.readyState !== WebSocket.CLOSED) socket.close();
   }
 
@@ -264,6 +281,10 @@ class EdgeTtsClient {
       const total = request.audio.reduce((sum, part) => sum + part.length, 0);
       trace("speech.turn_ended", { requestId: request.traceId, attempt: request.attempt,
         bytes: total, boundaries: request.boundaries.length });
+      if (this.video && total === 0) {
+        request.reject(speechError(t("errors.audio"), "empty_audio"));
+        return;
+      }
       const audio = new Uint8Array(total);
       let offset = 0;
       for (const part of request.audio) {
@@ -294,7 +315,7 @@ class EdgeTtsClient {
     }
   }
 
-  async speak(text, options = {}, traceId) {
+  async speak(text, options = {}, traceId, videoJob) {
     const voice = options.voice || DEFAULT_VOICE;
     const rate = percent(options.rate);
     const pitch = hertz(options.pitch);
@@ -310,13 +331,24 @@ class EdgeTtsClient {
 
     const generation = this.generation;
     let lastError;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const delays = this.video ? VIDEO_RETRY_DELAYS : [350];
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      if (attempt > 0 && videoJob && !await videoJob.isActive()) {
+        throw new DOMException(t("library.export.canceled"), "AbortError");
+      }
+      const started = Date.now();
+      let request;
+      let connectedAt;
       try {
         if (generation !== this.generation) throw new Error(t("tts.connectionClosed"));
         await this.ensureConnected(traceId);
         if (generation !== this.generation) throw new Error(t("tts.connectionClosed"));
 
         const socket = this.ws;
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+          throw speechError(t("tts.disconnected"), "socket_unavailable");
+        }
+        connectedAt = this.connectedAt;
         const requestId = randomHex();
         const message =
           `X-RequestId:${requestId}\r\n` +
@@ -327,13 +359,13 @@ class EdgeTtsClient {
         return await new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             this.pending.delete(requestId);
-            reject(new Error(t("tts.timeout")));
+            reject(speechError(t("tts.timeout"), "response_timeout"));
             if (this.ws === socket && !this.pending.size) {
               this.disconnect(socket, t("tts.disconnected"));
             }
           }, 60000);
 
-          this.pending.set(requestId, {
+          request = {
             resolve: (value) => {
               clearTimeout(timer);
               resolve(value);
@@ -346,27 +378,42 @@ class EdgeTtsClient {
             boundaries: [],
             traceId,
             attempt: attempt + 1,
-          });
+          };
+          this.pending.set(requestId, request);
 
           try {
             socket.send(message);
             trace("speech.sent", { requestId: traceId, attempt: attempt + 1 });
-          } catch (error) {
+          } catch {
             clearTimeout(timer);
             this.pending.delete(requestId);
-            reject(error);
+            reject(speechError(t("tts.disconnected"), "request_send_failed"));
           }
         });
       } catch (error) {
         if (generation !== this.generation) throw new Error(t("tts.connectionClosed"));
-        record("speech.request_failed", { attempt: attempt + 1, error });
+        const retryable = !this.video || (error.speechCause && !NON_RETRYABLE_CLOSE_CODES.has(error.code));
+        const retryInMs = retryable ? delays[attempt] : undefined;
+        if (this.video) {
+          await record("video.speech_failed", {
+            jobId: videoJob?.jobId, index: videoJob?.index, chunks: videoJob?.chunks,
+            attempt: attempt + 1, retryInMs, elapsedMs: Date.now() - started,
+            socketAgeMs: connectedAt === undefined ? undefined : Math.round(performance.now() - connectedAt),
+            phase: request ? "speech_response" : "speech_connect", cause: error.speechCause,
+            errorName: error.name, code: error.code, wasClean: error.wasClean,
+            receivedAudio: Boolean(request?.audio.some(frame => frame.length)), online: globalThis.navigator?.onLine,
+          });
+        } else {
+          record("speech.request_failed", { attempt: attempt + 1, error });
+        }
         trace("speech.request_failed", { requestId: traceId, attempt: attempt + 1 });
         lastError = error;
         // A failed request must not close a socket another request is using.
-        if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
+        if (retryInMs === undefined) break;
+        await new Promise(resolve => setTimeout(resolve, retryInMs));
       }
     }
-    throw Object.assign(new Error(lastError.message), { retryableSpeech: true });
+    throw Object.assign(lastError, { retryableSpeech: true });
   }
 
   close() {
@@ -377,6 +424,8 @@ class EdgeTtsClient {
 }
 
 export const tts = new EdgeTtsClient();
+// Video synthesis can fail or reconnect while the live player is prefetching.
+export const videoTts = new EdgeTtsClient(true);
 export async function listVoices() {
   const response = await fetch(VOICES_URL, { cache: "no-store" });
   if (!response.ok) throw new Error(t("tts.voicesFailed", { status: response.status }));

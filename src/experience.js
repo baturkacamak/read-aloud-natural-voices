@@ -4,16 +4,16 @@
   const i18n = globalThis.SesliOkuI18n;
   const t = (key, params, fallback) =>
     i18n ? i18n.t(key, params, fallback) : fallback ?? key;
-  function create({ state, prepareChunks, startSession, showUi, updateUi, setStatus, toggleSettings, renderHighlightStyle, sendToBackground, stop, togglePlayback, skip, previewWord }) {
+  function create({ state, prepareChunks, startSession, showUi, updateUi, setStatus, toggleSettings, renderHighlightStyle, sendToBackground, stop, togglePlayback, skip, previewWord, startVideoJob }) {
     const library = globalThis.SesliOkuLibrary;
     const preferences = globalThis.SesliOkuSettings;
     const runtime = { durations: new Map(), chunks: null, audioIndex: -1, pending: null, lastSave: 0, wordOffset: 0,
-      focus: false, focusFollow: true, focusRows: [], exportToken: 0, exporting: false, exportBlob: null, excludeKey: "", excluded: new Set(), picker: null, exportResume: null, offlineId: null, loop: null, a: null, b: null };
+      focus: false, focusFollow: true, focusRows: [], exportJob: null, exportBlob: null, excludeKey: "", excluded: new Set(), picker: null, loop: null, a: null, b: null };
     let mediaOwned=false;let previousMetadata=null;
     let listened=0;let tickAt=performance.now();let lastFlush=performance.now();
     function listeningTick() {
       const now=performance.now();const seconds=Math.min(1,Math.max(0,(now-tickAt)/1000));tickAt=now;
-      if(state.playing&&!state.paused&&state.audio&&!state.audio.paused&&!state.audio.ended&&state.audio.readyState>=2&&!runtime.exporting)listened+=seconds;
+      if(state.playing&&!state.paused&&state.audio&&!state.audio.paused&&!state.audio.ended&&state.audio.readyState>=2&&!runtime.exportJob)listened+=seconds;
       if(now-lastFlush>15000)flushListening();
     }
     function flushListening(completed=false) {
@@ -375,76 +375,189 @@
       i18n?.subscribe(() => { repeatStatus(); updateProgress(); });
       repeatStatus();focusSettings(); updateProgress();
     }
-    async function exportAudio(requestAudio, offline = false) {
-      if (runtime.exporting) throw new Error(t("experience.exportBusy"));
+    function downloadAudio(parts, filename) {
+      const blob = new Blob(parts, { type: "audio/mpeg" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url; link.download = filename;
+      document.documentElement.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return blob;
+    }
+
+    async function exportAudio(requestAudio, kind = "mp3") {
+      if (runtime.exportJob) throw new Error(t("experience.exportBusy"));
       const chunks = (state.chunks.length ? state.chunks : prepareChunks()).map(chunk => ({ ...chunk }));
       if (!chunks.length) throw new Error(t("experience.exportEmpty"));
-      const settings = structuredClone(state.settings); const token = ++runtime.exportToken; const session = state.session;
-      const resumeAfter = state.playing && !state.paused;
-      if (resumeAfter) { state.paused = true; state.audio?.pause(); updateUi(); }
-      runtime.exporting = true; runtime.exportResume = { resumeAfter, session };
-      const filename = `${(document.title || "read-aloud").replace(/[\\/:*?"<>|]/g, "_").slice(0, 120)}.mp3`;
-      let offlineId=null;
+      const settings = structuredClone(state.settings);
+      const controller = new AbortController();
+      const { signal } = controller;
+      const title = document.title || "read-aloud";
+      const offline = kind === "offline";
+      const filename = offline ? title : `${title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 120)}.${kind}`;
+      const jobId = [...crypto.getRandomValues(new Uint32Array(4))].join("-");
+      let updates = Promise.resolve();
+      const update = (value, begin = false) => {
+        const result = updates.then(() =>
+          library.mutate({ type: "export", jobId, begin, from: ["working", "paused"], value: { kind, filename, jobId, ...value } }));
+        updates = result.catch(() => {});
+        return result;
+      };
+      const progress = completed => ({
+        status: "working",
+        percent: Math.min(99, Math.floor(completed / chunks.length * 100)),
+        completed,
+        total: chunks.length,
+      });
+      const job = { id: jobId, kind, filename, controller, update, parts: [], progress: progress(0),
+        session: state.session, resume: state.playing && !state.paused };
+      const report = value => {
+        job.progress = value;
+        return update({ ...value, status: job.pauseGate ? "paused" : "working" });
+      };
+      const waitForResume = async () => {
+        while (job.pauseGate && !signal.aborted) await job.pauseGate.promise;
+        signal.throwIfAborted();
+      };
+      runtime.exportJob = job;
+      runtime.exportBlob = null;
+      if (job.resume) { state.paused = true; state.audio?.pause(); updateUi(); }
+      job.claim = update(progress(0), true);
+
+      let offlineId = null;
+      let claimed = false;
       try {
-        const parts = [];
-        if(offline){const response=await sendToBackground({type:'VAULT_BEGIN',value:{...page(),chunks:chunks.map(chunk=>({text:chunk.text})),settings}});offlineId=response.book.id;runtime.offlineId=offlineId;}
-        await library.mutate({ type: "export", value: { status: "working", percent: 0, filename, kind: offline ? "offline" : "mp3", bookId: offlineId } });
-        for (let index = 0; index < chunks.length; index++) {
-          if (token !== runtime.exportToken) return;
-          await library.mutate({ type: "export", value: { status: "working", percent: Math.round(index / chunks.length * 100), filename, kind: offline ? "offline" : "mp3", bookId: offlineId, completed: index, total: chunks.length, chars: chunks[index].text.length, waitingSince: Date.now() } });
-          const result = await requestAudio(chunks[index].text, chunks[index], settings, !offline);
-          if (token !== runtime.exportToken) return;
-          if(offline){let binary='';for(let pos=0;pos<result.audio.length;pos+=0x8000)binary+=String.fromCharCode(...result.audio.subarray(pos,pos+0x8000));await sendToBackground({type:'VAULT_PART',id:offlineId,index,part:{audio:btoa(binary),boundaries:result.boundaries,sourceOffsets:result.sourceOffsets}});}
-          else {
-            if (settings.playbackRate !== 1) await library.mutate({ type: 'export', value: {status:'working', kind:'mp3', filename, percent:Math.round(index / chunks.length * 100), completed:index, total:chunks.length, chars:chunks[index].text.length, waitingSince:Date.now(), phase:'tempo', speed:settings.playbackRate} });
-            const audio = await globalThis.SesliOkuAudioExport.convert(result.audio, settings.playbackRate || 1, () => token !== runtime.exportToken);
-            if (token !== runtime.exportToken) return;
-            parts.push(library.stripMp3Tags(audio));
-          }
-          await library.mutate({ type: "export", value: { status: "working", percent: Math.round((index + 1) / chunks.length * 100), filename, kind: offline ? "offline" : "mp3", bookId: offlineId } });
+        await job.claim;
+        claimed = true;
+        signal.throwIfAborted();
+        if (offline) {
+          const response = await sendToBackground({ type: "VAULT_BEGIN", value: { ...page(), chunks: chunks.map(({ text }) => ({ text })), settings } });
+          offlineId = job.offlineId = response.book.id;
+          signal.throwIfAborted();
         }
-        if (token !== runtime.exportToken) return;
-        if(offline){await sendToBackground({type:'VAULT_FINISH',id:offlineId});if(token!==runtime.exportToken)return;await library.mutate({type:'export',value:{status:'done',kind:'offline',id:offlineId,percent:100,filename:document.title}});offlineId=null;runtime.offlineId=null;return;}
-        const blob = new Blob(parts, { type: "audio/mpeg" }); runtime.exportBlob = blob;
-        const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = filename;
-        document.documentElement.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-        await library.mutate({ type: "export", value: { status: "done", percent: 100, filename } });
+        const rate = settings.playbackRate || 1;
+        for (const [index, chunk] of chunks.entries()) {
+          await waitForResume();
+          const currentPart = {
+            ...progress(index), bookId: offlineId, chars: chunk.text.length, waitingSince: Date.now(),
+          };
+          await report(currentPart);
+          await waitForResume();
+          const result = await requestAudio(chunk.text, chunk, settings, !offline);
+          await waitForResume();
+
+          if (offline) {
+            let binary = "";
+            for (let offset = 0; offset < result.audio.length; offset += 0x8000) {
+              binary += String.fromCharCode(...result.audio.subarray(offset, offset + 0x8000));
+            }
+            const audio = btoa(binary);
+            await sendToBackground({ type: "VAULT_PART", id: offlineId, index, part: { audio, boundaries: result.boundaries, sourceOffsets: result.sourceOffsets } });
+          } else {
+            if (rate !== 1) await report({ ...currentPart, phase: "tempo", speed: rate });
+            await waitForResume();
+            const audio = await globalThis.SesliOkuAudioExport.convert(result.audio, rate, () => signal.aborted);
+            await waitForResume();
+            job.parts.push(library.stripMp3Tags(audio));
+          }
+          signal.throwIfAborted();
+          await report({ ...progress(index + 1), bookId: offlineId });
+        }
+        await waitForResume();
+        if (offline) {
+          await sendToBackground({ type: "VAULT_FINISH", id: offlineId });
+          signal.throwIfAborted();
+          await update({ status: "done", id: offlineId, percent: 100 });
+          offlineId = null;
+        } else {
+          runtime.exportBlob = downloadAudio(job.parts, filename);
+          await update({ status: "done", percent: 100 });
+        }
       } catch (error) {
-        if (token === runtime.exportToken) await library.mutate({ type: "export", value: { status: "error", error: error.message } });
+        if (!signal.aborted) {
+          if (claimed) await update({ status: "error", error: error.message });
+          else throw error;
+        }
       } finally {
-        if(offlineId)sendToBackground({type:'VAULT_REMOVE',id:offlineId}).catch(()=>{});
-        if (token === runtime.exportToken) { runtime.exporting = false; restoreExportPlayback(); }
+        if (offlineId) sendToBackground({ type: "VAULT_REMOVE", id: offlineId }).catch(() => {});
+        controller.abort();
+        endExport(job);
       }
     }
-    function restoreExportPlayback() {
-      const saved = runtime.exportResume; runtime.exportResume = null;
-      if (saved?.resumeAfter && state.playing && state.session === saved.session) { state.paused = false; state.audio?.play().catch(() => {}); updateUi(); }
+
+    function endExport(job) {
+      if (runtime.exportJob !== job) return;
+      runtime.exportJob = null;
+      if (job.resume && state.playing && state.session === job.session) {
+        state.paused = false;
+        state.audio?.play().catch(() => {});
+        updateUi();
+      }
     }
-    function cancelExport() { if(runtime.offlineId){sendToBackground({type:'VAULT_REMOVE',id:runtime.offlineId}).catch(()=>{});runtime.offlineId=null;} runtime.exportToken++; runtime.exporting = false; restoreExportPlayback(); library.mutate({ type: "export", value: { status: "canceled" } }).catch(() => {}); }
+    function cancelExport() {
+      const job = runtime.exportJob;
+      if (!job) return;
+      job.controller.abort();
+      job.pauseGate?.resolve();
+      if (job.offlineId) sendToBackground({ type: "VAULT_REMOVE", id: job.offlineId }).catch(() => {});
+      endExport(job);
+      job.claim.then(() => job.update({ status: "canceled" })).catch(() => {});
+    }
+    async function controlAudioExport(action, id) {
+      const job = runtime.exportJob;
+      if (!job || job.kind !== "mp3" || (id && job.id !== id)) return;
+      if (action === "pauseExport" && !job.pauseGate) {
+        job.pauseGate = Promise.withResolvers();
+        await job.update({ ...job.progress, status: "paused" });
+      } else if (action === "resumeExport" && job.pauseGate) {
+        const gate = job.pauseGate;
+        job.pauseGate = null;
+        const update = job.update({ ...job.progress, status: "working" });
+        gate.resolve();
+        await update;
+      } else if (action === "downloadPartial" && job.parts.length) {
+        downloadAudio(job.parts, library.partialExportFilename(job.filename));
+      }
+    }
     async function perform(action, args, requestAudio) {
       if (action === "resume") { await resume(args?.anchor); return { message: t("experience.resumeMessage") }; }
       if (action === "bookmark") return bookmark();
       if (action === "focus") { toggleFocus(); return { message: t("experience.focusMessage") }; }
       if (action === "pickExclude") { pickExclude(); return { message: t("experience.pickExcludeMessage") }; }
-      if(action==='offlineSave'){exportAudio(requestAudio,true).catch(error=>setStatus(error.message,true));return {message:t('experience.offlineMessage')};}
+      if(action==='offlineSave'){exportAudio(requestAudio,"offline").catch(error=>setStatus(error.message,true));return {message:t('experience.offlineMessage')};}
       if(action==='repeat'){repeatAction(args?.mode);return {message:t('experience.repeatMessage')};}
       if (action === "export") { exportAudio(requestAudio).catch(error => setStatus(error.message, true)); return { message: t("experience.exportMessage") }; }
-      if (action === "cancelExport") { cancelExport(); return { message: t("library.export.canceled") }; }
+      if (action === "exportVideo") {
+        const { context } = await library.action("context");
+        if (!context?.videoExport || context.videoExport === "reload" || context.videoExportVersion !== 2) throw new Error(t("errors.videoReload"));
+        if (context.videoExport !== "available") throw new Error(t("errors.videoUnavailable"));
+        await startVideoJob(state.chunks.length ? state.chunks : prepareChunks(), args?.captionTransition);
+        return { message: "" };
+      }
+      if (action === "cancelExport") {
+        if (library.current().export?.background) return library.action("cancelExport");
+        if (args?.jobId && args.jobId !== runtime.exportJob?.id) return { message: "" };
+        cancelExport();
+        return { message: t("library.export.canceled") };
+      }
+      if (["pauseExport", "resumeExport", "downloadPartial"].includes(action)) {
+        await controlAudioExport(action, args?.jobId);
+        return { message: "" };
+      }
       throw new Error(t("experience.unknownTool"));
     }
     function initialize() {
       library.subscribe(value => { try { applyExclusions(value); } catch {} });
       setInterval(listeningTick,250);
       window.addEventListener('blur',()=>cancelScrub(true));
-      window.addEventListener("pagehide", () => {listeningTick();flushListening();save(true);});
+      window.addEventListener("pagehide", () => {listeningTick();flushListening();save(true);cancelExport();});
       document.addEventListener("visibilitychange", () => { if (document.hidden) save(true); });
     }
-    function stopped() { cancelScrub(false);listeningTick();flushListening(); runtime.loop=null; runtime.a=null; runtime.b=null;repeatStatus(); save(true); cancelExportIfActive(); runtime.picker?.(); if (reader) { runtime.focus = false; reader.hidden = true; renderHighlightStyle(); } }
-    function cancelExportIfActive() { if (runtime.exporting) cancelExport(); }
+    function stopped() { cancelScrub(false);listeningTick();flushListening(); runtime.loop=null; runtime.a=null; runtime.b=null;repeatStatus(); save(true); cancelExport(); runtime.picker?.(); if (reader) { runtime.focus = false; reader.hidden = true; renderHighlightStyle(); } }
     return { mount, initialize, scrubbing:()=>!!scrub, timeline, seekTo, seekBy, seekToWord, loopTick, nextRepeat, clearRepeat() {runtime.loop=null;repeatStatus();}, beforeSession, audioStarted, metadata, spokenWord, save, perform, stopped, updateProgress,
       invalidate() { runtime.durations.clear();wordTimings.clear(); focusSettings(); }, focusOpen: () => runtime.focus,
       resumeFocus() { runtime.focusFollow = true; markFocus(state.index); },
-      debug: () => ({ scrub:scrub?.preview?{...scrub.preview}:null, sections:sectionRows,mediaOwned, ...timeline(), loop: runtime.loop, a:runtime.a,b:runtime.b, focus: runtime.focus, exporting: runtime.exporting, exportBlob: runtime.exportBlob, exclusions: [...runtime.excluded].map(element => element.id || elementPath(element)) }) };
+      debug: () => ({ scrub:scrub?.preview?{...scrub.preview}:null, sections:sectionRows,mediaOwned, ...timeline(), loop: runtime.loop, a:runtime.a,b:runtime.b, focus: runtime.focus, exporting: !!runtime.exportJob, exportBlob: runtime.exportBlob, exclusions: [...runtime.excluded].map(element => element.id || elementPath(element)) }) };
   }
   globalThis.SesliOkuExperience = Object.freeze({ create });
 })();

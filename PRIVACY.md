@@ -43,7 +43,16 @@ yer imleri, liste öğeleri ve hariç tutma kuralları Kitaplıktan silinebilir.
 Tarayıcı profilini silmek veya eklentiyi kaldırmak bu yerel kayıtları temizler.
 
 MP3 indirmede ses bellekte birleştirilir ve tarayıcının normal indirme
-mekanizmasıyla kaydedilir. Tamamlanan MP3 parçaları ve kelime zamanları, kesintiden sonra yeniden kullanılmak üzere uzantının yerel IndexedDB önbelleğinde tutulur. Önbellek anahtarı seslendirilen metin ve ses ayarlarının SHA-256 özetidir. Parçalar 7 gün geçerlidir; yeni kayıt sırasında süresi dolanlar ve 100 MB sınırını aşan eski kayıtlar temizlenir. Bu önbellek senkronize edilmez. İndirilen dosya, eklenti kaldırıldığında silinmez.
+mekanizmasıyla kaydedilir. MP4 indirmede ses ve altyazılı video cihazda
+kodlanır. Video oluşturmak için ek bir servise veri gönderilmez. İndirmenin
+sekme veya tarayıcı kapandıktan sonra sürebilmesi için metin, ses ayarları
+ve ara video bölümleri geçici olarak cihazda tutulur. Son hazır MP4,
+yeniden indirilebilmesi için eklentide yerel olarak saklanır. Tamamlanan
+ses parçaları ve kelime zamanları, kesintiden sonra yeniden kullanılmak üzere
+uzantının yerel IndexedDB önbelleğinde tutulur. Önbellek anahtarı seslendirilen
+metin ve ses ayarlarının SHA-256 özetidir. Parçalar 7 gün geçerlidir; yeni kayıt
+sırasında süresi dolanlar ve 100 MB sınırını aşan eski kayıtlar temizlenir.
+Bu önbellek senkronize edilmez. İndirilen dosya, eklenti kaldırıldığında silinmez.
 Okuma listesi yalnızca kullanıcı başlattığında sıradaki adreslere gider.
 
 ### 4. Belge ve çevrimdışı ses kitaplığı

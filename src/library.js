@@ -114,7 +114,12 @@
       } else if (op.type === "queueStop") {
         next.queueRunning = false; next.queueItemId = null; next.queueTabId = null;
         next.queue = next.queue.map(item => item.status === "reading" ? { ...item, status: "pending" } : item);
-      } else if (op.type === "export") next.export = op.value;
+      } else if (op.type === "export") {
+        if (op.begin) {
+          if (["working", "paused"].includes(next.export?.status)) throw new Error(t("experience.exportBusy"));
+        } else if (op.jobId && (next.export?.jobId !== op.jobId || !(op.from || ["working"]).includes(next.export.status))) return next;
+        next.export = op.value;
+      }
       else if (op.type === "forget") delete next.pages[pageKey(op.url)];
       else throw new Error(t("errors.unknownLibraryAction"));
       const pages = Object.entries(next.pages).sort((a, b) => (a[1].updated || 0) - (b[1].updated || 0)).slice(-100);
@@ -126,7 +131,14 @@
   const tags = value => [...new Set((Array.isArray(value) ? value : String(value || '').split(',')).map(tag=>String(tag).trim().slice(0,40)).filter(Boolean))].slice(0,12);
   function siteOrigin(url) { try { const parsed=new URL(url);return /^https?:$/.test(parsed.protocol) ? parsed.origin : ''; } catch { return ''; } }
   async function action(action, args = {}) {
-    return rpc("LIBRARY_ACTION", { action, args });
+    try {
+      return await rpc("LIBRARY_ACTION", { action, args });
+    } catch (error) {
+      if (action === "exportVideo" && /Receiving end does not exist|Extension context invalidated/i.test(error?.message)) {
+        throw new Error(t("errors.videoReload"));
+      }
+      throw error;
+    }
   }
   function subscribe(listener) { listeners.add(listener); listener(data); return () => listeners.delete(listener); }
   // Resolve text before considering a DOM path: paths can survive while their text changes.
@@ -239,13 +251,17 @@
     if (end - start >= 128 && bytes[end - 128] === 84 && bytes[end - 127] === 65 && bytes[end - 126] === 71) end -= 128;
     return bytes.slice(start, end);
   }
+  function partialExportFilename(filename) {
+    const suffix = t("library.partialSuffix").replace(/[\\/:*?"<>|]/g, "_");
+    return filename.replace(/\.(mp[34])$/i, extension => ` - ${suffix}${extension}`);
+  }
   function mount(root) {
     root.classList.add("reading-library");
     const groups = [['records','library.group.records'],['documents','library.group.documents'],['statistics','library.group.statistics'],['management','library.group.management']];
     const tabPrefix = `library-${crypto.randomUUID()}`;
     root.innerHTML = `<div class="library-current" role="status">${t("library.loading")}</div>
       <div class="library-buttons"><button type="button" class="pref-button" data-library="resume" data-i18n="library.resume">${t("library.resume")}</button><button type="button" class="pref-button" data-library="bookmark" data-i18n="library.addBookmark">${t("library.addBookmark")}</button></div>
-      <div class="library-export" role="status"></div>
+      <div class="library-export" role="status" tabindex="-1"></div>
 
       <div class="pref-tabs library-tabs" role="tablist" aria-label="${t("library.tabsLabel")}" data-i18n-aria-label="library.tabsLabel">${groups.map(([key,labelKey],index)=>`<button type="button" class="pref-tab" role="tab" id="${tabPrefix}-tab-${key}" data-library-tab="${key}" aria-controls="${tabPrefix}-panel-${key}" aria-selected="${index===0}" tabindex="${index===0?0:-1}" data-i18n="${labelKey}">${t(labelKey)}</button>`).join('')}</div>
       ${groups.map(([key])=>`<section class="library-panel" role="tabpanel" id="${tabPrefix}-panel-${key}" data-library-panel="${key}" aria-labelledby="${tabPrefix}-tab-${key}" ${key==='records'?'':'hidden'}></section>`).join('')}
@@ -254,13 +270,38 @@
       <details><summary data-i18n="library.bookmarks">${t("library.bookmarks")}</summary><ul class="library-bookmarks"></ul></details>
       <details><summary data-i18n="library.queue">${t("library.queue")}</summary><div class="library-buttons"><button type="button" class="pref-button" data-library="queueCurrent" data-i18n="library.queueCurrent">${t("library.queueCurrent")}</button><button type="button" class="pref-button" data-library="queueStart" data-i18n="library.queueStart">${t("library.queueStart")}</button><button type="button" class="pref-button" data-library="queueStop" data-i18n="library.queueStop">${t("library.queueStop")}</button></div><div class="library-url"><input type="url" placeholder="https://…" aria-label="${t("library.queueUrlPlaceholder")}" data-i18n-aria-label="library.queueUrlPlaceholder"><button type="button" class="pref-button" data-library="queueAdd" data-i18n="library.queueAdd">${t("library.queueAdd")}</button></div><ul class="library-queue"></ul></details>
 <div class="library-buttons"><button type="button" class="pref-button" data-library="focus" data-i18n="library.focus">${t("library.focus")}</button></div>`;
-    root.querySelector('[data-library-panel="documents"]').innerHTML = `<div class="library-buttons"><button type="button" class="pref-button" data-library="export" data-i18n="library.export">${t("library.export")}</button><button type="button" class="pref-button" data-library="cancelExport" data-i18n="library.cancelExport" hidden>${t("library.cancelExport")}</button></div>`;
+    root.querySelector('[data-library-panel="documents"]').innerHTML = `
+      <div class="library-buttons">
+        <button type="button" class="pref-button" data-library="export" data-i18n="library.export">${t("library.export")}</button>
+        <button type="button" class="pref-button" data-library="prepareVideo" aria-expanded="false" aria-controls="${tabPrefix}-video-options" data-i18n="library.prepareVideo">${t("library.prepareVideo")}</button>
+      </div>
+      <div class="library-video-options" id="${tabPrefix}-video-options" hidden>
+        <div class="field" data-caption-field hidden>
+          <label for="${tabPrefix}-caption-transition" data-i18n="library.captionTransition">${t("library.captionTransition")}</label>
+          <select id="${tabPrefix}-caption-transition" data-caption-transition>
+            <option value="none" data-i18n="library.captionTransition.none">${t("library.captionTransition.none")}</option>
+          </select>
+        </div>
+        <div class="library-buttons">
+          <button type="button" class="pref-button" data-library="exportVideo" data-i18n="library.exportVideo">${t("library.exportVideo")}</button>
+          <button type="button" class="pref-button" data-library="dismissVideo" data-i18n="reader.cancel">${t("reader.cancel")}</button>
+        </div>
+      </div>
+      <div class="library-buttons library-export-job" hidden>
+        <button type="button" class="pref-button" data-library="pauseExport" hidden data-i18n="library.pauseExport">${t("library.pauseExport")}</button>
+        <button type="button" class="pref-button" data-library="resumeExport" hidden data-i18n="library.resumeExport">${t("library.resumeExport")}</button>
+        <button type="button" class="pref-button" data-library="downloadPartial" hidden data-i18n="library.downloadPartial">${t("library.downloadPartial")}</button>
+        <button type="button" class="pref-button" data-library="resumeVideo" data-i18n="library.resumeVideo" hidden>${t("library.resumeVideo")}</button>
+        <button type="button" class="pref-button" data-library="downloadVideo" data-i18n="library.downloadVideo" hidden>${t("library.downloadVideo")}</button>
+        <button type="button" class="pref-button" data-library="cancelExport" data-i18n="library.cancelExport" hidden>${t("library.cancelExport")}</button>
+      </div>`;
     root.querySelector('[data-library-panel="management"]').innerHTML = `      <details><summary data-i18n="library.exclusions">${t("library.exclusions")}</summary><button type="button" class="pref-button" data-library="pickExclude" data-i18n="library.pickExclude">${t("library.pickExclude")}</button><ul class="library-exclusions"></ul></details>
       <details><summary data-i18n="library.dictionary">${t("library.dictionary")}</summary><label><span data-i18n="library.dictionaryLabel">${t("library.dictionaryLabel")}</span><textarea rows="4" class="library-dictionary" placeholder="${t("library.dictionaryPlaceholder")}" aria-label="${t("library.dictionary")}" data-i18n-placeholder="library.dictionaryPlaceholder" data-i18n-aria-label="library.dictionary"></textarea></label><button type="button" class="pref-button" data-library="dictionary" data-i18n="library.saveDictionary">${t("library.saveDictionary")}</button></details>
 `;
     function activateGroup(key, focus=false) {
       if(!groups.some(([id])=>id===key))return;
       globalThis.SesliOkuSettings?.closeDropdowns();
+      if (key !== "documents") setVideoOptionsOpen(false, false);
       for(const tab of root.querySelectorAll('[data-library-tab]')){
         const selected=tab.dataset.libraryTab===key;
         tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;
@@ -282,6 +323,38 @@
     const onActivate=event=>activateGroup(event.detail);
     root.addEventListener('click',onTabClick);root.addEventListener('keydown',onTabKey);root.addEventListener('library-activate',onActivate);
     let context = null; const drafts=new Map();
+    const videoOptions = root.querySelector(".library-video-options");
+    const prepareVideo = root.querySelector('[data-library="prepareVideo"]');
+    const submitVideo = root.querySelector('[data-library="exportVideo"]');
+    const dismissVideo = root.querySelector('[data-library="dismissVideo"]');
+    const captionTransition = root.querySelector("[data-caption-transition]");
+    const exportStatus = root.querySelector(".library-export");
+    const exportJob = root.querySelector(".library-export-job");
+    const pauseExport = root.querySelector('[data-library="pauseExport"]');
+    const resumeExport = root.querySelector('[data-library="resumeExport"]');
+    const downloadPartial = root.querySelector('[data-library="downloadPartial"]');
+    const cancelExport = root.querySelector('[data-library="cancelExport"]');
+    const resumeVideo = root.querySelector('[data-library="resumeVideo"]');
+    const downloadVideo = root.querySelector('[data-library="downloadVideo"]');
+    let submittingVideo = false;
+    let lastTransition = "none";
+    function setVideoOptionsOpen(open, notifyLayout = true) {
+      if (videoOptions.hidden === !open) return;
+      if (!open) globalThis.SesliOkuSettings?.closeDropdowns();
+      if (open && captionTransition.value !== lastTransition) {
+        captionTransition.value = lastTransition;
+        captionTransition.dispatchEvent(new Event("change"));
+      }
+      videoOptions.hidden = !open;
+      prepareVideo.setAttribute("aria-expanded", String(open));
+      if (notifyLayout) root.dispatchEvent(new CustomEvent("library-group-change", { bubbles: true, detail: "documents" }));
+    }
+    videoOptions.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.defaultPrevented || submittingVideo) return;
+      event.preventDefault();
+      setVideoOptionsOpen(false);
+      prepareVideo.focus();
+    });
     const feedback = text => { root.querySelector(".library-feedback").textContent = text; };
     const button = (label, actionName, args = {}) => { const node = document.createElement("button"); node.type = "button"; node.className = "pref-button"; node.textContent = label; node.dataset.library = actionName; node._libraryArgs = args; return node; };
     function refresh(value) {
@@ -327,8 +400,13 @@
     }
     function refreshExport(value) {
       const job = value.export;
-      const exportText = job?.status === "working"
-        ? t(job.kind === "offline" ? "library.export.workingOffline" : "library.export.workingMp3", { percent: job.percent })
+      const working = job?.status === "working";
+      const paused = job?.status === "paused";
+      const busy = working || paused;
+      const canPause = job?.kind === "mp3" || job?.kind === "mp4";
+      const workingKey = { offline: "library.export.workingOffline", mp4: "library.export.workingMp4" }[job?.kind] || "library.export.workingMp3";
+      let exportText = working
+        ? t(workingKey, { percent: job.percent })
         : job?.status === "done"
           ? t(job.kind === "offline" ? "library.export.offlineDone" : "library.export.downloaded", { filename: job.filename })
           : job?.status === "error"
@@ -336,24 +414,56 @@
             : job?.status === "canceled"
               ? t("library.export.canceled")
               : "";
-      const output = root.querySelector(".library-export");
-      output.textContent = exportText;
-      if (job?.status === "working" && job.waitingSince) {
+      if (paused) exportText = job.kind.toUpperCase() + " · " + t("player.paused") + " · " + job.percent + "%";
+      if (paused || (working && job.kind === "mp4")) {
+        if (Number.isInteger(job.completed) && job.total > 0) {
+          exportText += " · " + t("library.export.videoParts", { completed: job.completed, total: job.total });
+        }
+      } else if (working && job.waitingSince) {
         const seconds = Math.max(0, Math.floor((Date.now() - job.waitingSince) / 1000));
-        output.textContent += " · " + t(job.phase === "tempo" ? "library.export.tempo" : "library.export.parts", { completed: job.completed, total: job.total, current: job.completed + 1, chars: job.chars, seconds, speed: job.speed });
-        if (seconds >= 30 && job.phase !== "tempo") output.textContent += " · " + t("library.export.slow");
-        output.textContent += " · " + t("library.export.keepOpen");
+        exportText += " · " + t(job.phase === "tempo" ? "library.export.tempo" : "library.export.parts", { completed: job.completed, total: job.total, current: job.completed + 1, chars: job.chars, seconds, speed: job.speed });
+        if (seconds >= 30 && job.phase !== "tempo") exportText += " · " + t("library.export.slow");
+        exportText += " · " + t("library.export.keepOpen");
       }
-      root.querySelector('[data-library="export"]').disabled = job?.status === "working";
-      root.querySelector('[data-library="cancelExport"]').hidden = job?.status !== "working";
+      if (exportStatus.textContent !== exportText) exportStatus.textContent = exportText;
+      if (busy && !videoOptions.hidden) {
+        const active = root.getRootNode().activeElement;
+        const restoreFocus = active === prepareVideo || videoOptions.contains(active);
+        setVideoOptionsOpen(false);
+        if (restoreFocus) exportStatus.focus({ preventScroll: true });
+      }
+      prepareVideo.disabled = busy || submittingVideo;
+      submitVideo.disabled = busy || submittingVideo;
+      dismissVideo.disabled = submittingVideo;
+      root.querySelector('[data-library="export"]').disabled = busy || submittingVideo;
+      pauseExport.hidden = !(canPause && working);
+      resumeExport.hidden = !(canPause && paused);
+      downloadPartial.hidden = !(canPause && job.completed > 0 && (busy || (job.background && job.status === "error")));
+      cancelExport.hidden = !busy;
+      resumeVideo.hidden = !(job?.background && job.status === "error");
+      downloadVideo.hidden = !(job?.background && job.status === "done");
+      exportJob.hidden = [pauseExport, resumeExport, downloadPartial, cancelExport, resumeVideo, downloadVideo].every(button => button.hidden);
     }
     root.querySelector('[type="search"]').addEventListener('input',()=>refresh(data));
     root.addEventListener('focusout',()=>setTimeout(()=>refresh(data),0));
     const progressTimer = setInterval(() => {
-      if (root.isConnected && data.export?.status === "working") refreshExport(data);
+      if (root.isConnected && data.export?.status === "working" && data.export.kind !== "mp4") refreshExport(data);
     }, 1000);
     const unsubscribe = subscribe(refresh);
-    action("context").then(result => { context = result.context; refresh(data);root.dispatchEvent(new Event('library-context')); }).catch(error => feedback(error.message));
+    action("context").then(result => {
+      context = result.context;
+      if (context?.captionTransitions?.length) {
+        for (const id of context.captionTransitions) {
+          const key = `library.captionTransition.${id}`;
+          const option = new Option(t(key), id);
+          option.dataset.i18n = key;
+          captionTransition.add(option);
+        }
+        captionTransition.closest("[data-caption-field]").hidden = false;
+      }
+      refresh(data);
+      root.dispatchEvent(new Event('library-context'));
+    }).catch(error => feedback(error.message));
     const unsubscribeSettings = globalThis.SesliOkuSettings.subscribe(settings => {
       if (document.activeElement !== root.querySelector(".library-dictionary") && root.getRootNode().activeElement !== root.querySelector(".library-dictionary")) root.querySelector(".library-dictionary").value = (settings.pronunciationRules || []).map(rule => `${rule.from} = ${rule.to}`).join("\n");
     });
@@ -364,7 +474,50 @@
         if (name === "dictionary") { await globalThis.SesliOkuSettings.update({ pronunciationRules: dictionary(root.querySelector(".library-dictionary").value) }); feedback(t("library.dictionarySaved")); return; }
         if (name === "queueAdd") { args.url = root.querySelector('input[type="url"]').value; name = "queueAddUrl"; }
         if (name === "queueCurrent") { args.url = context?.url; args.title = context?.title; name = "queueAddUrl"; }
-        const result = await action(name, args); feedback(result.message || t("library.done"));
+        if (name === "prepareVideo") {
+          if (context?.videoExport === "reload") throw new Error(t("errors.videoReload"));
+          if (context?.videoExport && context.videoExport !== "available") throw new Error(t("errors.videoUnavailable"));
+          feedback("");
+          setVideoOptionsOpen(videoOptions.hidden);
+          return;
+        }
+        if (name === "dismissVideo") {
+          setVideoOptionsOpen(false);
+          prepareVideo.focus();
+          return;
+        }
+        if (name === "exportVideo") {
+          if (videoOptions.hidden) return;
+          args.captionTransition = captionTransition.value;
+          const hadFocus = root.getRootNode().activeElement === submitVideo;
+          submittingVideo = true;
+          refreshExport(data);
+          try {
+            await action(name, args);
+            lastTransition = args.captionTransition;
+            setVideoOptionsOpen(false);
+            if (hadFocus && exportStatus.textContent) exportStatus.focus({ preventScroll: true });
+            feedback("");
+          } finally {
+            submittingVideo = false;
+            refreshExport(data);
+          }
+          return;
+        }
+        if (name === "export") setVideoOptionsOpen(false);
+        if (exportJob.contains(target)) {
+          if (target.hidden) return;
+          args.jobId = data.export?.jobId;
+          target.disabled = true;
+          try {
+            const result = await action(name, args);
+            feedback(result.message ?? "");
+          } finally {
+            target.disabled = false;
+          }
+          return;
+        }
+        const result = await action(name, args); feedback(result.message ?? t("library.done"));
         if (name === "pickExclude" && location.protocol === "chrome-extension:") window.close();
       } catch (error) { feedback(error.message); }
     });
@@ -388,6 +541,12 @@
       .library-tabs { flex-wrap:wrap; margin:8px 0 0; }
       .library-panel { min-width:0; }
       .library-panel[hidden] { display:none !important; }
+      .library-video-options {
+        box-sizing: border-box; max-inline-size: 24rem; margin-block: 8px; padding: 9px;
+        border: 1px solid var(--border, #56604a); border-radius: var(--theme-radius, 5px);
+      }
+      .library-video-options > .library-buttons { margin-block: 8px 0; }
+      .library-export-job { width: fit-content; max-width: 100%; padding-block-start: 7px; border-block-start: 1px solid var(--border, #56604a); }
       .reading-library details { margin-top: 10px; }
       .reading-library summary { cursor: pointer; }
       .reading-library ul { margin: 7px 0; padding: 0; list-style: none; }
@@ -425,6 +584,6 @@
       @media (max-width: 460px) { .playback-controls { padding-inline: 4px; } .playback-strip { padding-block: 5px; gap: 4px; } .playback-strip button { padding: 0 4px; } .playback-strip output { font-size: 9px; } }
     }
   `;
-  globalThis.SesliOkuLibrary = Object.freeze({ ready, pageKey, queueUrl, mutate, css, action, subscribe, dictionary, pronounce, mapBoundaries, detectLanguage, stripMp3Tags, mount,
+  globalThis.SesliOkuLibrary = Object.freeze({ ready, pageKey, queueUrl, mutate, css, action, subscribe, dictionary, pronounce, mapBoundaries, detectLanguage, stripMp3Tags, partialExportFilename, mount,
     clean, tags, siteOrigin, resolveAnchor, current: () => data, isReady: () => loaded });
 })();

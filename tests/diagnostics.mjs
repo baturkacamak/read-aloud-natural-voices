@@ -27,6 +27,17 @@ assert.equal(entry.url, undefined);
 assert.equal(entry.audio, undefined);
 assert.ok(Number.isFinite(Date.parse(entry.at)));
 
+await log.record("video.export_failed", {
+  jobId: "9c60bd25-20ae-42e5-b679-fbdf54ab92ce",
+  phase: "save_checkpoint", errorName: "QuotaExceededError", index: 934, chunks: 2110,
+});
+assert.equal(data.diagnosticLog.at(-1).phase, "save_checkpoint");
+assert.equal(data.diagnosticLog.at(-1).errorName, "QuotaExceededError");
+await log.record("video.export_failed", { jobId: "private title", phase: "private phase", errorName: "privateName" });
+assert.equal(data.diagnosticLog.at(-1).jobId, undefined);
+assert.equal(data.diagnosticLog.at(-1).phase, undefined);
+assert.equal(data.diagnosticLog.at(-1).errorName, "Error");
+
 await Promise.all(Array.from({ length: 510 }, (_, index) => log.record("reading.stopped", { index })));
 assert.equal(data.diagnosticLog.length, 500);
 assert.equal(data.diagnosticLog[0].index, 10);

@@ -22,6 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { zipSync, strToU8 } from "fflate";
+import { BufferSource, Input, MP4 } from "mediabunny";
 import { checkAdditions } from "./additions.mjs";
 import { checkScrubbing } from "./scrubbing.mjs";
 import { checkPlaybackSpeed } from "./playback-speed.mjs";
@@ -650,6 +651,12 @@ async function main() {
 
     async function checkExperienceFeatures() {
       console.log("\n  Reading library and playback tools");
+      const exportControl = name => evalIso(`(() => {
+        const root = document.querySelector('#sesli-oku-host').shadowRoot;
+        const button = root.querySelector('[data-library="${name}"]');
+        if (button.hidden || button.disabled || !button.getClientRects().length) throw new Error('Export control is unavailable');
+        button.click();
+      })()`);
       await evalIso(`__sesliOkuTest.stop(); SesliOkuSettings.update({ ...SesliOkuSettings.defaults, autoFollow: false })`, true);
       await pageCdp.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
       await evalIso(`__sesliOkuTest.syntheticAudio(20000); __sesliOkuTest.startBlocks(["#p1", "#p2", "#p3"])`);
@@ -725,8 +732,22 @@ async function main() {
       await evalIso(`__sesliOkuTest.stop()`);
       await pageCdp.send('Page.setDownloadBehavior', { behavior:'allow', downloadPath: profile });
       const mp3 = readFileSync(path.join(ROOT,'tests','fixture.mp3')).toString('base64');
-      await evalIso(`__sesliOkuTest.audioData(${JSON.stringify(mp3)}); __sesliOkuTest.startBlocks(['#p1','#p2','#p3']); __sesliOkuTest.pause(); __sesliOkuTest.libraryAction('export')`, true);
-      await waitFor("MP3 download ready", () => evalIso(`SesliOkuLibrary.current().export?.status==='done'`));
+      const audioExportUi = await evalIso(`(() => {
+        __sesliOkuTest.audioData(${JSON.stringify(mp3)});
+        __sesliOkuTest.startBlocks(['#p1','#p2','#p3']);
+        __sesliOkuTest.pause();
+        __sesliOkuTest.toggleSettings(true);
+        const root = document.querySelector('#sesli-oku-host').shadowRoot;
+        root.querySelector('[data-tab="library"]').click();
+        root.querySelector('[data-library-tab="documents"]').click();
+        const prepare = root.querySelector('[data-library="prepareVideo"]');
+        const options = root.getElementById(prepare.getAttribute('aria-controls'));
+        const initiallyHidden = options.hidden && !options.getClientRects().length;
+        root.querySelector('[data-library="export"]').click();
+        return initiallyHidden && options.hidden;
+      })()`);
+      await waitFor("MP3 download ready", () => evalIso(`SesliOkuLibrary.current().export?.status==='done' && !!__sesliOkuTest.experience().exportBlob`));
+      check("Documents starts MP3 directly with the video settings hidden", audioExportUi);
       const decodedDuration = await evalIso(`(async()=>{ const b=__sesliOkuTest.experience().exportBlob; const c=new AudioContext();try{return (await c.decodeAudioData(await b.arrayBuffer())).duration;}finally{await c.close();} })()`, true);
       check("MP3 export combines all three paragraphs into decodable audio", decodedDuration > .85 && decodedDuration < 1.5, String(decodedDuration));
       const filename = await evalIso(`SesliOkuLibrary.current().export.filename`);
@@ -757,11 +778,338 @@ async function main() {
       check('exported MP3 embeds the selected 1.5x playback speed',fastDuration<decodedDuration*.85&&fastDuration>decodedDuration*.5,String(fastDuration));
       check('changing playback speed reuses normal-speed cached audio',await evalIso(`__sesliOkuTest.snapshot().testRequests.length`)===requestsBeforeSpeed);
       check('MP3 export does not change live playback settings',await evalIso(`__sesliOkuTest.snapshot().settings.playbackRate===1.5&&__sesliOkuTest.snapshot().paused`));
+      const browser = await connectCDP((await json(`http://127.0.0.1:${port}/json/version`)).webSocketDebuggerUrl);
+      try {
+        await browser.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: profile });
+        await evalIso(`(() => {
+          const root = document.querySelector('#sesli-oku-host').shadowRoot;
+          __sesliOkuTest.toggleSettings(true);
+          root.querySelector('[data-tab="library"]').click();
+          root.querySelector('[data-library-tab="documents"]').click();
+        })()`);
+        await waitFor("MP4 caption transition choices", () => evalIso(`(
+          document.querySelector('#sesli-oku-host').shadowRoot.querySelector('[data-caption-transition]')?.options.length === 8
+        )`));
+        const transitions = await evalIso(`(() => {
+          const root = document.querySelector('#sesli-oku-host').shadowRoot;
+          const select = root.querySelector('[data-caption-transition]');
+          const prepare = root.querySelector('[data-library="prepareVideo"]');
+          const options = root.getElementById(prepare.getAttribute('aria-controls'));
+          const previousJob = SesliOkuLibrary.current().export;
+          prepare.click();
+          const opened = !options.hidden && options.getClientRects().length > 0 &&
+            prepare.getAttribute('aria-expanded') === 'true';
+          const values = Array.from(select.options, option => option.value);
+          const initial = select.value;
+          function pickPush() {
+            root.getElementById(select.id + '-trigger').click();
+            root.getElementById(select.id + '-listbox').querySelector('[data-option-index="1"]').click();
+          }
+          pickPush();
+          root.querySelector('[data-library="dismissVideo"]').click();
+          const canceled = options.hidden && prepare.getAttribute('aria-expanded') === 'false' &&
+            root.activeElement === prepare && SesliOkuLibrary.current().export === previousJob;
+          prepare.click();
+          const reset = select.value === 'none';
+          const field = root.getElementById(select.id + '-trigger');
+          field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          const escaped = options.hidden && root.activeElement === prepare;
+          prepare.click();
+          pickPush();
+          return { values, initial, selected: select.value, opened, canceled, reset, escaped };
+        })()`);
+        check("MP4 settings open on request and can be canceled without starting an export",
+          transitions.opened && transitions.canceled && transitions.reset && transitions.escaped, JSON.stringify(transitions));
+        check("MP4 settings offer the seven transitions and start with no animation",
+          transitions.initial === "none" && transitions.selected === "push" &&
+          transitions.values.join(",") === "none,push,focus,zoom,lines,words,typewriter,split", JSON.stringify(transitions));
+        await evalIso(`(() => {
+          const root = document.querySelector('#sesli-oku-host').shadowRoot;
+          const progress = [];
+          const stop = SesliOkuLibrary.subscribe(({export: job}) => {
+            if (job?.kind === 'mp4' && job.status === 'working') {
+              progress.push({ ...job, label: root.querySelector('.library-export').textContent });
+            }
+          });
+          globalThis.__readExportProgress = () => { stop(); return progress; };
+          root.querySelector('[data-library-panel="documents"] [data-library="exportVideo"]').click();
+        })()`);
+        const job = await waitFor("MP4 export result", () => evalIso(`(() => {
+          const job = SesliOkuLibrary.current().export;
+          return job?.kind === 'mp4' && ['done', 'error'].includes(job.status) && job;
+        })()`), 20000);
+        check("captioned MP4 export finishes from the Documents button", job.status === "done", job.error);
+        check("MP4 settings close after export and the finished-video download is separate", await evalIso(`(() => {
+          const root = document.querySelector('#sesli-oku-host').shadowRoot;
+          const prepare = root.querySelector('[data-library="prepareVideo"]');
+          const options = root.getElementById(prepare.getAttribute('aria-controls'));
+          const download = root.querySelector('[data-library="downloadVideo"]');
+          return options.hidden && !download.closest('.library-export-job').hidden && !download.hidden;
+        })()`));
+        const progress = await evalIso(`__readExportProgress()`);
+        check("MP4 keeps completed parts visible from startup through encoding",
+          progress.some(item => item.phase === "video") &&
+          progress.every(item => Number.isInteger(item.completed) && item.total === 3 &&
+            item.label.includes(item.completed + "/" + item.total) && !item.label.includes("MP3") &&
+            item.label === progress.find(part => part.completed === item.completed).label));
+        check("MP4 percentage never goes backward between parts",
+          progress.length > 1 && progress.every((item, index) => !index || item.percent >= progress[index - 1].percent));
+        if (job.status === "done") {
+          const savedPath = path.join(profile, filename.replace(/\.mp3$/, ".mp4"));
+          await waitFor("MP4 download on disk", () => existsSync(savedPath));
+          const file = readFileSync(savedPath);
+          check("MP4 download uses the article name and MP4 container", file.subarray(4, 8).toString() === "ftyp");
+          const input = new Input({ formats: [MP4], source: new BufferSource(file) });
+          try {
+            const track = await input.getPrimaryVideoTrack();
+            const { averagePacketRate } = await track.computePacketStats();
+            check("selecting a transition exports video at the animation frame rate",
+              approx(averagePacketRate, 30, 5), String(averagePacketRate));
+          } finally {
+            input.dispose();
+          }
+          const media = await evalIso(`(async () => {
+            const bytes = Uint8Array.from(atob(${JSON.stringify(file.toString("base64"))}), char => char.charCodeAt(0));
+            const url = URL.createObjectURL(new Blob([bytes], {type:'video/mp4'}));
+            const video = document.createElement('video');
+            const loaded = new Promise((resolve, reject) => {
+              video.onloadeddata = resolve;
+              video.onerror = () => reject(new Error(video.error.message));
+            });
+            video.src = url;
+            try {
+              await loaded;
+              const canvas = new OffscreenCanvas(180, 95);
+              const ctx = canvas.getContext('2d');
+              function caption() {
+                ctx.drawImage(video, 0, 495, 720, 380, 0, 0, 180, 95);
+                return ctx.getImageData(0, 0, 180, 95).data;
+              }
+              const first = caption();
+              const seek = new Promise(resolve => video.onseeked = resolve);
+              video.currentTime = .16;
+              await seek;
+              const changedPixels = caption().filter((value, index) => Math.abs(value - first[index]) > 25).length;
+              const context = new OfflineAudioContext(1, 1, 48000);
+              const audio = await context.decodeAudioData(bytes.buffer);
+              return { width: video.videoWidth, height: video.videoHeight, duration: video.duration,
+                audioDuration: audio.duration, changedPixels };
+            } finally { URL.revokeObjectURL(url); }
+          })()`, true);
+          check("MP4 contains a 720×1280 video and tempo-adjusted audio", media.width === 720 && media.height === 1280 &&
+            Math.abs(media.duration - fastDuration) < .15 && Math.abs(media.audioDuration - media.duration) < .12, JSON.stringify(media));
+          check("the rendered caption changes within the first paragraph", media.changedPixels > 200, String(media.changedPixels));
+          check("MP4 reuses cached audio and preserves paused playback", await evalIso(
+            `__sesliOkuTest.snapshot().testRequests.length === ${requestsBeforeSpeed} && __sesliOkuTest.snapshot().paused`));
+        }
+        await evalIso(`SesliOkuSettings.update({pitch:9})`, true);
+        await evalIso(`__sesliOkuTest.syntheticAudio(9000); __sesliOkuTest.startBlocks(['#p1','#p2','#p3']);`);
+        await waitFor("active reading before MP4", () => evalIso(`__sesliOkuTest.snapshot().audioState?.currentTime > .1`));
+        const mismatch = await evalIso(`(async () => {
+          const send = chrome.runtime.sendMessage;
+          chrome.runtime.sendMessage = async message => {
+            if (message.action === 'context') {
+              const response = await send(message);
+              delete response.context.videoExport;
+              return response;
+            }
+            if (message.type === 'OPEN_VIDEO_EXPORT') return {ok:false, error:'Unknown message: OPEN_VIDEO_EXPORT'};
+            return send(message);
+          };
+          try { await __sesliOkuTest.libraryAction('exportVideo'); return false; }
+          catch (error) {
+            return error.message === SesliOkuI18n.t('errors.videoReload') &&
+              !__sesliOkuTest.snapshot().paused && !__sesliOkuTest.experience().exporting;
+          } finally { chrome.runtime.sendMessage = send; }
+        })()`, true);
+        check("a stale background gives reload guidance without touching playback", mismatch);
+        await waitFor("background compatibility check settles", () => evalIso(`!__sesliOkuTest.experience().exporting`));
+        await evalIso(`__sesliOkuTest.requestDelay(1200)`);
+        await evalIso(`__sesliOkuTest.libraryAction('exportVideo')`, true);
+        await waitFor("cancelable MP4 preparation", () => evalIso(
+          `SesliOkuLibrary.current().export?.kind === 'mp4' && SesliOkuLibrary.current().export?.waitingSince`));
+        const start = await evalIso(`__sesliOkuTest.snapshot().audioState?.currentTime`);
+        await WAIT(300);
+        check("reading keeps playing while MP4 is being prepared", await evalIso(
+          `(() => {const s=__sesliOkuTest.snapshot();return !s.paused && s.audioState?.currentTime > ${start} + .15;})()`));
+        await evalIso(`__sesliOkuTest.libraryAction('cancelExport')`, true);
+        await WAIT(1250);
+        check("canceling MP4 prevents late completion", await evalIso(
+          `SesliOkuLibrary.current().export.status === 'canceled' && !__sesliOkuTest.experience().exporting`));
+
+        const malformed = await evalIso(`chrome.runtime.sendMessage({
+          target: "background", type: "BEGIN_VIDEO_EXPORT",
+          value: {
+            title: "Synthetic private MP4 title",
+            chunks: [{ text: "Synthetic private caption for the malformed audio check." }],
+            settings: SesliOkuSettings.defaults,
+            fixture: { audio: "AA==", duration: 1000 },
+          },
+        })`, true);
+        check("malformed fixture starts an MP4 job", malformed?.ok);
+        const failedVideo = await waitFor("MP4 stops when the audio cannot be decoded", () => evalIso(`(() => {
+          const job = SesliOkuLibrary.current().export;
+          return job?.kind === "mp4" && job.status === "error" && job;
+        })()`));
+        const loggedFailure = await waitFor("persistent MP4 decode failure", () => evalIso(`(async () => {
+          const { diagnosticLog } = await chrome.storage.local.get("diagnosticLog");
+          return diagnosticLog?.find(entry => entry.event === "video.export_failed" &&
+            entry.jobId === ${JSON.stringify(failedVideo.jobId)});
+        })()`, true));
+        check("MP4 records its failure phase and checkpoint without private text",
+          failedVideo.completed === 0 && loggedFailure.phase === "decode_audio" &&
+          loggedFailure.index === 0 && loggedFailure.chunks === 1 && loggedFailure.errorName === "EncodingError" &&
+          !JSON.stringify(loggedFailure).includes("Synthetic private"), JSON.stringify(loggedFailure));
+
+        const source = await json(
+          `http://127.0.0.1:${port}/json/new?${encodeURIComponent(fixtureUrl)}`, { method: "PUT" }
+        );
+        const sourceCdp = await connectCDP(source.webSocketDebuggerUrl);
+        const sourceContexts = [];
+        sourceCdp.onEvent(event => {
+          if (event.method === "Runtime.executionContextCreated" && event.params.context.auxData?.type === "isolated") {
+            sourceContexts.push(event.params.context.id);
+          }
+        });
+        const closeSource = () => fetch(`http://127.0.0.1:${port}/json/close/${source.id}`);
+        async function evaluateSource(expression) {
+          const result = await sourceCdp.send("Runtime.evaluate", {
+            expression, awaitPromise: true, returnByValue: true, contextId: sourceContexts.at(-1),
+          });
+          if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+          return result.result.value;
+        }
+        try {
+          await sourceCdp.send("Runtime.enable");
+          await waitFor("MP4 source test hook", () => sourceContexts.length && evaluateSource("typeof __sesliOkuTest === 'object'"));
+          await evaluateSource(`(async () => {
+            document.title = 'Detached MP4 fixture';
+            const ids = [];
+            for (let index = 0; index < 10; index++) {
+              const paragraph = document.createElement('p');
+              paragraph.id = 'export-part-' + index;
+              paragraph.textContent = 'This is a fictional paragraph with index ' + index + ' for background video export.';
+              document.body.append(paragraph);
+              ids.push('#' + paragraph.id);
+            }
+            __sesliOkuTest.audioData(${JSON.stringify(mp3)});
+            __sesliOkuTest.requestDelay(300);
+            __sesliOkuTest.startBlocks(ids);
+            __sesliOkuTest.pause();
+            await __sesliOkuTest.libraryAction('exportVideo', { captionTransition: 'typewriter' });
+          })()`);
+          await sourceCdp.send("Page.reload");
+          await waitFor("MP4 advances after source reload", () => evalIso(`(() => {
+            const job = SesliOkuLibrary.current().export;
+            return job?.filename === 'Detached MP4 fixture.mp4' && job.status === 'working' && job.completed >= 2;
+          })()`));
+          check("MP4 progress is available from a different tab after source reload", true);
+          await exportControl("pauseExport");
+        } finally {
+          await closeSource();
+          sourceCdp.close();
+        }
+        const pausedVideo = await waitFor("MP4 paused in the background", () => evalIso(`(() => {
+          const job = SesliOkuLibrary.current().export;
+          return job?.status === 'paused' && job;
+        })()`));
+        await WAIT(400);
+        check("MP4 holds its checkpoint when paused after closing its source tab",
+          pausedVideo.completed >= 2 && pausedVideo.completed < pausedVideo.total && await evalIso(
+            `SesliOkuLibrary.current().export.status === 'paused' && SesliOkuLibrary.current().export.completed === ${pausedVideo.completed}`));
+        const partialVideo = path.join(profile, await evalIso(`SesliOkuLibrary.partialExportFilename(SesliOkuLibrary.current().export.filename)`));
+        await exportControl("downloadPartial");
+        await waitFor("partial MP4 download", () => existsSync(partialVideo));
+        const partialMedia = new Input({ formats: [MP4], source: new BufferSource(readFileSync(partialVideo)) });
+        let partialDuration;
+        try {
+          partialDuration = await partialMedia.computeDuration();
+          check("the prepared MP4 contains both video and audio tracks",
+            Boolean(await partialMedia.getPrimaryVideoTrack() && await partialMedia.getPrimaryAudioTrack()) && partialDuration > 0);
+        } finally {
+          partialMedia.dispose();
+        }
+        await exportControl("resumeExport");
+        const detached = path.join(profile, "Detached MP4 fixture.mp4");
+        await waitFor("MP4 finishes after closing its source tab", () => evalIso(`(() => {
+          const job = SesliOkuLibrary.current().export;
+          return job?.filename === 'Detached MP4 fixture.mp4' && ['done', 'error'].includes(job.status) && job;
+        })()`).then(job => {
+          if (job?.status === "error") throw new Error(job.error);
+          return job;
+        }));
+        await waitFor("detached MP4 download", () => existsSync(detached));
+        check("background MP4 combines multiple saved sections after the source tab closes",
+          readFileSync(detached).subarray(4, 8).toString() === "ftyp");
+        const finishedMedia = new Input({ formats: [MP4], source: new BufferSource(readFileSync(detached)) });
+        try {
+          const fullDuration = await finishedMedia.computeDuration();
+          check("MP4 continues the same job and the partial file contains only the prepared prefix",
+            approx(partialDuration / fullDuration, pausedVideo.completed / pausedVideo.total, .03) &&
+            await evalIso(`SesliOkuLibrary.current().export.jobId === ${JSON.stringify(pausedVideo.jobId)}`));
+        } finally {
+          finishedMedia.dispose();
+        }
+      } finally {
+        browser.close();
+        await pageCdp.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: profile });
+        await evalIso(`
+          document.querySelector('#sesli-oku-host').shadowRoot.querySelector('[data-library-tab="records"]').click();
+          __sesliOkuTest.pause();
+          __sesliOkuTest.audioData(${JSON.stringify(mp3)});
+          __sesliOkuTest.requestDelay(0);
+          SesliOkuSettings.update({pitch:0});
+        `, true);
+      }
       await evalIso(`SesliOkuSettings.update({playbackRate:1})`,true);
       const beforeCachedExport = await evalIso(`__sesliOkuTest.snapshot().testRequests.length`);
       await evalIso(`__sesliOkuTest.libraryAction('export')`, true);
       await waitFor('cached export completes',()=>evalIso(`SesliOkuLibrary.current().export?.status==='done' && !__sesliOkuTest.experience().exporting`));
       check('completed MP3 parts are reused without synthesis', await evalIso(`__sesliOkuTest.snapshot().testRequests.length`) === beforeCachedExport);
+      await evalIso(`(async () => {
+        await SesliOkuSettings.update({pitch:14});
+        __sesliOkuTest.requestDelay(550);
+        document.querySelector('#sesli-oku-host').shadowRoot.querySelector('[data-library-tab="documents"]').click();
+        const convert = SesliOkuAudioExport.convert;
+        let conversions = 0;
+        SesliOkuAudioExport.convert = async (...args) => {
+          const audio = await convert(...args);
+          if (++conversions === 2) await new Promise(resolve => {
+            globalThis.finishPausedConversion = () => {
+              SesliOkuAudioExport.convert = convert;
+              resolve();
+            };
+          });
+          return audio;
+        };
+        await __sesliOkuTest.libraryAction('export');
+      })()`, true);
+      await waitFor("MP3 has one part ready and another in conversion", () => evalIso(
+        `SesliOkuLibrary.current().export?.completed === 1 && typeof finishPausedConversion === 'function'`));
+      await exportControl("pauseExport");
+      const pausedAudio = await waitFor("paused MP3", () => evalIso(`(() => {
+        const job = SesliOkuLibrary.current().export;
+        return job?.status === 'paused' && job;
+      })()`));
+      await evalIso(`finishPausedConversion(); delete globalThis.finishPausedConversion`);
+      const partialAudio = path.join(profile, await evalIso(`SesliOkuLibrary.partialExportFilename(SesliOkuLibrary.current().export.filename)`));
+      await exportControl("downloadPartial");
+      await waitFor("partial MP3 download", () => existsSync(partialAudio));
+      await WAIT(600);
+      const bytes = readFileSync(partialAudio).toString("base64");
+      const duration = await evalIso(`(async () => {
+        const context = new OfflineAudioContext(1, 1, 44100);
+        const bytes = Uint8Array.from(atob(${JSON.stringify(bytes)}), char => char.charCodeAt(0));
+        return (await context.decodeAudioData(bytes.buffer)).duration;
+      })()`, true);
+      check("the prepared MP3 plays and downloading it leaves the job paused",
+        pausedAudio.completed === 1 && duration > 0 && duration < decodedDuration &&
+        await evalIso(`SesliOkuLibrary.current().export.status === 'paused' && SesliOkuLibrary.current().export.completed === 1`));
+      await exportControl("resumeExport");
+      await waitFor("resumed MP3 finishes", () => evalIso(`SesliOkuLibrary.current().export?.status === 'done' && !__sesliOkuTest.experience().exporting`));
+      check("MP3 continues and completes the same job", await evalIso(
+        `SesliOkuLibrary.current().export.jobId === ${JSON.stringify(pausedAudio.jobId)} && __sesliOkuTest.experience().exportBlob.size > ${readFileSync(partialAudio).length}`));
+      await evalIso(`document.querySelector('#sesli-oku-host').shadowRoot.querySelector('[data-library-tab="records"]').click()`);
       await evalIso(`SesliOkuSettings.update({pitch:17})`, true);
       await evalIso(`__sesliOkuTest.requestDelay(500); __sesliOkuTest.libraryAction('export')`, true);
       await waitFor('cancelable export',()=>evalIso(`SesliOkuLibrary.current().export?.status==='working'`));

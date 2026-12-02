@@ -66,3 +66,10 @@ Language model license: Apache-2.0 (src/vendor/tesseract/lang/LICENSE).
 All OCR code and models are local; no CDN or document upload is used.
 
 MP3 tempo export: SoundTouchJS 0.1.30 (LGPL-2.1) and lamejs 1.2.1 (LGPL-3.0), bundled in src/vendor/audio/codecs.js. License texts are included alongside it. Sources: https://github.com/cutterbl/SoundTouchJS/tree/v0.1.30 and https://github.com/zhuker/lamejs. Rebuild with npm run vendor:audio; integration code: src/audio-export.js.
+
+MP4 export uses Mediabunny and its AAC encoder 1.66.5 (MPL-2.0).
+Source: https://github.com/Vanilagy/mediabunny/tree/52ca0157194bad6ae3f2a4238cf7cffaa7b8449a
+The AAC worker includes FFmpeg (LGPL-2.1-or-later).
+FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/60a2818f76dcd1fee3155b1791304af104a0fc1b
+AAC worker build instructions: https://github.com/Vanilagy/mediabunny/tree/52ca0157194bad6ae3f2a4238cf7cffaa7b8449a/packages/aac-encoder
+License texts are included in src/vendor/video. Rebuild with npm run vendor:video.

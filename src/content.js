@@ -130,7 +130,7 @@
   window.addEventListener("pagehide", () => { if (state.playing) diagnostic("page.leaving"); });
 
   const experience = globalThis.SesliOkuExperience.create({ state,
-    prepareChunks: () => buildChunks(collectBlocks()), startSession, showUi, updateUi, setStatus, toggleSettings, renderHighlightStyle, sendToBackground, stop, togglePlayback, skip, previewWord });
+    prepareChunks: () => buildChunks(collectBlocks()), startSession, showUi, updateUi, setStatus, toggleSettings, renderHighlightStyle, sendToBackground, stop, togglePlayback, skip, previewWord, startVideoJob });
 
   themes.subscribe(applyTheme);
 
@@ -403,11 +403,44 @@
     }
   }
 
-  async function speechSettings(text, chunk, settings) {
-    if (!settings.autoVoice) return settings;
+  function chunkLanguage(text, chunk, settings) {
     const languageNode = chunk?.el?.closest("[lang]");
     const explicit = languageNode && languageNode !== document.documentElement ? languageNode.lang : "";
-    const language = library.detectLanguage(text, explicit, document.documentElement.lang || settings.voice);
+    return library.detectLanguage(text, explicit, document.documentElement.lang || settings.voice);
+  }
+
+  async function startVideoJob(chunks, captionTransition) {
+    const book = globalThis.SesliOkuDocument?.book;
+    const offlineBook = book?.kind === "audio" ? book.id : undefined;
+    const settings = { ...state.settings };
+    if (offlineBook) settings.voice = book.settings?.voice || settings.voice;
+    const fixture = TEST_MODE && state.testAudio ? {
+      audio: audioBase64(state.testAudio), duration: state.testAudioMs, delay: state.testRequestDelay,
+    } : undefined;
+    return sendToBackground({ type: "BEGIN_VIDEO_EXPORT", value: {
+      title: document.title, settings, offlineBook, fixture, captionTransition,
+      chunks: chunks.map(chunk => {
+        if (offlineBook) {
+          const index = chunk.el?.closest("[data-book-part]")?.dataset.bookPart;
+          if (index === undefined) throw new Error(t("reader.error.noOfflineAudio"));
+          return { text: chunk.text, offlineIndex: Number(index) };
+        }
+        return { text: chunk.text, language: settings.autoVoice ? chunkLanguage(chunk.text, chunk, settings) : undefined };
+      }),
+    } });
+  }
+
+  function audioBase64(bytes) {
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    }
+    return btoa(binary);
+  }
+
+  async function speechSettings(text, chunk, settings) {
+    if (!settings.autoVoice) return settings;
+    const language = chunkLanguage(text, chunk, settings);
     const preferred = language === "tr" ? settings.turkishVoice : language === "en" ? settings.englishVoice : "";
     if (preferred) return { ...settings, voice: preferred };
     if (!state.voiceCatalog) {

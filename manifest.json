@@ -29,7 +29,8 @@
     "contextMenus",
     "activeTab",
     "scripting",
-    "alarms"
+    "alarms",
+    "offscreen"
   ],
   "host_permissions": [
     "https://speech.platform.bing.com/*",

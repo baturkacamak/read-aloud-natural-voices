@@ -50,6 +50,7 @@ Read Aloud: Natural Voices, Edge'in Read Aloud servisini kullanarak web sayfalar
 | **Takip** | Metin görünümden çıkınca otomatik kaydırma; elle kaydırınca duraklar, **Okumaya dön** ile devam eder |
 | **Akış** | Paragraf buffer'ı + bir sonraki paragrafı önceden hazırlama; dev MP3 yok |
 | **Oynatıcı** | Sayfanın üstünde, içeriği aşağı iten oynatıcı; canlı hız (0.75×–2×), ses/hız/düzey ayarları, duraklat, önceki/sonraki paragraf, durdur |
+| **Dışa aktarma** | Kitaplık → Belgeler'den MP3 veya cümleleri sesle eşzamanlı gösteren 9:16 MP4 indir. MP4'ü destekleyen tarayıcılarda video cihazda hazırlanır. |
 | **Erişim** | Klavye kısayolları, sağ tık menüsü ve popup |
 | **Gizlilik** | Geliştiriciye veri gitmez; ayarlar yalnızca `chrome.storage.local` içinde |
 | **Kurulum** | Derleme yok, bağımlılık yok; klasörü Edge'e yükle veya ZIP kullan |
@@ -146,7 +147,7 @@ kullanır. Ayarlar yerel olarak kaydedilir ve açık arayüzler arasında eşzam
 | **Okuma** | Ses, okuma hızı, ses perdesi (−50…+50 Hz), ses düzeyi, oynatma hızı (0.5×–2×), seçimden sonra devam etme |
 | **Görünüm** | Beş tema, kelime/paragraf/ikisi/kapalı vurgu, tema rengi veya özel renk, vurgu yoğunluğu, ışık halkası yoğunluğu |
 | **Davranış** | Otomatik takip, yumuşak/anında kaydırma, paragraflar arasında 0–3 saniye bekleme, uyku zamanlayıcısı, konumu hatırlama |
-| **Kitaplık** | Kaldığın yerden devam, yer imleri, okuma listesi, okunmayacak alanlar, telaffuz sözlüğü, odak görünümü ve MP3 indirme |
+| **Kitaplık** | Kaldığın yerden devam, yer imleri, okuma listesi, okunmayacak alanlar, telaffuz sözlüğü, odak görünümü ve MP3/MP4 indirme |
 
 Vurgu ve takip ayarları sesi yeniden başlatmaz. Ses, okuma hızı, perde veya
 ses düzeyi değiştirildiğinde mevcut paragraf yeni ayarla başlar; duraklatma ve
@@ -168,7 +169,7 @@ profili günceller. Uyku zamanlayıcısı profillere dahil edilmez.
 ### Konum, yer imleri ve gelişmiş okuma araçları
 
 Kitaplık paneli dört alt sekmeye ayrılır: **Kayıtlar** (başlıklar, yer imleri,
-okuma listesi), **Belgeler** (dosya açma, çevrimdışı kayıtlar, MP3),
+okuma listesi), **Belgeler** (dosya açma, çevrimdışı kayıtlar, MP3 ve MP4 indirme),
 **İstatistikler** (dinleme süresi ve hedef), **Yönetim** (hariç tutulan alanlar,
 sözlük, site kuralları, eşitleme ve yedekleme). Devam et ve Yer imi ekle tüm
 alt sekmelerin üstünde kalır. Alt sekmeler mevcut temanın sekme stilini kullanır;
@@ -208,6 +209,7 @@ arama, açık bölümler ve kaydedilmemiş not taslakları korunur.
   gösterir. Paragrafa tıklamak veya Enter o noktadan okumayı başlatır.
   Görünüm sekmesinden 16–36 px yazı boyutu ve tema/kâğıt/koyu arka plan seçilir.
 - **MP3 indir:** Kitaplık → Belgeler bölümünden mevcut okuma metni tek MP3 olarak indirilebilir.
+- **Altyazılı MP4 indir:** Aynı bölümden mevcut okuma metni dikey video olarak indirilebilir. Okunan cümle ekranda görünür ve ses, seçili oynatma hızını kullanır. İş başladıktan sonra makale sekmesi kapatılabilir. Eklenti, tamamlanan video bölümlerini cihazda kaydeder ve Edge yeniden açıldığında devam eder. Hazır dosya Kitaplık → Belgeler’den tekrar indirilebilir.
   Okuma başlamadıysa sayfa metni kullanılır. Ses, perde, ses düzeyi, sözlük ve
   otomatik dil ayarları uygulanır; oynatma hızı ve paragraf arası bekleme dosyaya
   işlenmez. Ses Microsoft servisinde yeniden hazırlanır; internet gerekir.
@@ -429,7 +431,8 @@ flowchart LR
 | `src/library.js` | Yerel kitaplık, kuyruk verisi, telaffuz eşlemesi ve kitaplık paneli |
 | `src/insights.js` | Dinleme istatistikleri ve isteğe bağlı hesap eşitlemesi |
 | `src/ocr.js` | Yerel Tesseract işçisi, dil modelleri ve iptal yönetimi |
-| `src/experience.js` | Zaman çizgisi, konum/yer imi, odak, alan seçimi ve MP3 dışa aktarma |
+| `src/experience.js` | Zaman çizgisi, konum/yer imi, odak, alan seçimi ve dışa aktarma akışı |
+| `src/video-export.js` | Cümle zamanlaması, dikey video çizimi ve cihazda MP4 kodlama |
 | `src/settings.js` | Ortak ayar şeması, sekmeli panel, profiller ve arayüzler arası eşzamanlama |
 | `src/themes.js` | Ortak tema stilleri, tema seçimi, kalıcılık ve arayüzler arası eşzamanlama |
 | `src/content.js` | Metin çıkarma, parçalama, oynatma kuyruğu, vurgu, oynatıcı |

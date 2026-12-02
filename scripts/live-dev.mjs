@@ -1,12 +1,35 @@
-import { randomBytes } from 'node:crypto';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { createServer } from 'node:http';
+import { build } from 'esbuild';
 import { startLiveDev } from '../../shared-browser-extension-toolkit/scripts/live-dev/server.mjs';
 
 const project = process.cwd();
 const config = JSON.parse(await readFile(resolve(project, 'extension-live-dev.json'), 'utf8'));
+
+async function snapshotVideoPage(output) {
+  // The worker is bundled once, while src is live-linked. Give that worker a
+  // matching copy of the offscreen page so a later source edit cannot change
+  // which message protocol the offscreen document understands.
+  const paths = [
+    'video-export.html', 'video-export.js', 'video-caption.js', 'video-job-store.js', 'audio-export.js',
+    'vendor/audio/codecs.js', 'vendor/video/codecs.mjs', 'vendor/video/aac-worker.js',
+  ];
+  const files = await Promise.all(paths.map(async path => [path, await readFile(resolve(project, 'src', path))]));
+  const hash = createHash('sha256');
+  for (const [path, bytes] of files) hash.update(path).update(bytes);
+  const folder = 'live-dev-video-' + hash.digest('hex').slice(0, 16);
+  await Promise.all(files.map(async ([path, bytes]) => {
+    const target = resolve(output, folder, path);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target + '.tmp', bytes);
+    await rename(target + '.tmp', target);
+  }));
+  return folder + '/video-export.html';
+}
+
 const stateDir = resolve(process.env.XDG_STATE_HOME || resolve(homedir(), '.local/state'), 'read-aloud-natural-voices');
 const log = resolve(stateDir, 'dev.jsonl');
 await mkdir(stateDir, { recursive: true, mode: 0o700 });
@@ -60,40 +83,49 @@ const server = createServer(async (request, response) => {
   }
 });
 
-await new Promise((resolve, reject) => {
-  server.once('error', reject);
-  server.listen(0, '127.0.0.1', resolve);
-});
-const endpoint = `http://127.0.0.1:${server.address().port}`;
 let dev;
 try {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
   dev = await startLiveDev(config, project);
   const manifestPath = resolve(dev.output, 'manifest.json');
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   manifest.host_permissions.push(`${endpoint}/*`);
   const workerPath = resolve(dev.output, manifest.background.service_worker);
-  const worker = await readFile(workerPath, 'utf8');
-  await writeFile(resolve(dev.output, 'live-dev-reading-log.js'), `
+  const videoPage = await snapshotVideoPage(dev.output);
+  // Give Edge one worker script to replace when the unpacked extension reloads.
+  const worker = await build({
+    entryPoints: [workerPath],
+    bundle: true,
+    format: 'esm',
+    write: false,
+    banner: { js: `
+globalThis.__sesliOkuVideoPage = ${JSON.stringify(videoPage)};
 globalThis.__sesliOkuDevLog = entry => fetch(${JSON.stringify(endpoint + '/events')}, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', Authorization: ${JSON.stringify('Bearer ' + token)} },
   body: JSON.stringify(entry),
 }).catch(() => {});
 globalThis.__sesliOkuDevLog({ event: 'dev.worker', at: Date.now() });
-`, { mode: 0o600 });
-  await writeFile(workerPath, 'import "./live-dev-reading-log.js";\n' + worker);
+` },
+  });
+  manifest.background.service_worker = 'live-dev-background-bundled.js';
+  await writeFile(resolve(dev.output, manifest.background.service_worker), worker.outputFiles[0].contents, { mode: 0o600 });
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
   await appendFile(log, JSON.stringify({ event: 'dev.started', at: Date.now() }) + '\n', { mode: 0o600 });
   console.log(`Reading log: ${log}`);
+
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, async () => {
+      await Promise.all([dev.close(), new Promise(resolve => server.close(resolve))]);
+      await writes;
+    });
+  }
 } catch (error) {
   server.close();
   await dev?.close();
   throw error;
-}
-
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.once(signal, async () => {
-    await Promise.all([dev.close(), new Promise(resolve => server.close(resolve))]);
-    await writes;
-  });
 }
